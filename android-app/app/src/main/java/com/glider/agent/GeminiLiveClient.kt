@@ -1,11 +1,13 @@
 package com.glider.agent
 
+import android.net.Uri
 import android.util.Base64
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -21,6 +23,7 @@ class GeminiLiveClient(
     private val listener: Listener,
 ) {
     interface Listener {
+        fun onSocketOpen() {}
         fun onReady()
         fun onAudioChunk(pcm24k: ByteArray)
         fun onInterrupted()
@@ -30,18 +33,24 @@ class GeminiLiveClient(
     }
 
     private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     private var webSocket: WebSocket? = null
+    @Volatile
+    private var reportedError = false
 
     fun connect() {
+        reportedError = false
+        val encodedKey = Uri.encode(apiKey.trim())
         val url =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
 
         val request = Request.Builder().url(url).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                listener.onSocketOpen()
                 ws.send(buildSetupPayload().toString())
             }
 
@@ -49,11 +58,36 @@ class GeminiLiveClient(
                 handleServerMessage(text)
             }
 
+            // Gemini Live API BidiGenerateContent sends JSON server messages as binary frames.
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                handleServerMessage(bytes.utf8())
+            }
+
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                if (code != 1000 && !reportedError) {
+                    reportedError = true
+                    val detail = reason.ifBlank { "Connection closed (code $code)" }
+                    listener.onError(detail)
+                }
+                ws.close(code, reason)
+            }
+
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                listener.onError(t.message ?: "Gemini Live connection failed")
+                if (!reportedError) {
+                    reportedError = true
+                    val httpInfo = response?.let { "HTTP ${it.code}: ${it.message}" }
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: httpInfo ?: "Gemini Live connection failed"
+                    listener.onError(msg)
+                }
+                listener.onClosed()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (code != 1000 && !reportedError) {
+                    reportedError = true
+                    val detail = reason.ifBlank { "Connection closed (code $code)" }
+                    listener.onError(detail)
+                }
                 listener.onClosed()
             }
         })
@@ -172,6 +206,14 @@ class GeminiLiveClient(
         val json = try {
             JSONObject(raw)
         } catch (_: Exception) {
+            return
+        }
+
+        json.optJSONObject("error")?.let { err ->
+            if (!reportedError) {
+                reportedError = true
+                listener.onError(err.optString("message", "Gemini Live error"))
+            }
             return
         }
 
