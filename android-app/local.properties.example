@@ -1,0 +1,3 @@
+# Copy this file to android-app/local.properties and add your own Gemini API key.
+# Never commit local.properties to GitHub.
+GEMINI_API_KEY=your_gemini_api_key_here

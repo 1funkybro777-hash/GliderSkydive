@@ -1,0 +1,6 @@
+{
+  "name": "Glider",
+  "description": "Real-time Gemini voice and screen-vision assistant with live visual overlays, step-by-step guidance, and Android PWA support.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

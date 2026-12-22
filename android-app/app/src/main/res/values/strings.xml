@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Glider</string>
+    <string name="accessibility_description">Lets Glider tap, swipe, drag, and type in apps you ask Gemini to control while running in the background.</string>
+</resources>
