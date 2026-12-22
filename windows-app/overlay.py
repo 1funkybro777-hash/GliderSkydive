@@ -80,6 +80,39 @@ class _DrawCanvasWindow(QWidget):
         self._cursor_y = 320.0
         self._bubble_text = "Connecting..."
 
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        import sys
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                import ctypes.wintypes
+                hwnd = ctypes.wintypes.HWND(int(self.winId()))
+                GWL_EXSTYLE = -20
+                WS_EX_LAYERED = 0x00080000
+                WS_EX_TRANSPARENT = 0x00000020
+                WS_EX_TOPMOST = 0x00000008
+                WS_EX_TOOLWINDOW = 0x00000080
+                WS_EX_NOACTIVATE = 0x08000000
+                user32 = ctypes.windll.user32
+                get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+                set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+                get_long.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+                get_long.restype = ctypes.c_ssize_t
+                set_long.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+                set_long.restype = ctypes.c_ssize_t
+                user32.SetWindowPos.argtypes = [
+                    ctypes.wintypes.HWND, ctypes.wintypes.HWND,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                ]
+                ex = get_long(hwnd, GWL_EXSTYLE)
+                ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+                set_long(hwnd, GWL_EXSTYLE, ex)
+                # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                user32.SetWindowPos(hwnd, ctypes.wintypes.HWND(-1), 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010 | 0x0020)
+            except Exception:
+                pass
+
     def add_shape(self, shape: dict) -> None:
         self._shapes.append(shape)
         if len(self._shapes) > 40:

@@ -10,9 +10,10 @@ Native Windows companion to **Glider Android**, powered by **Gemini Live 1** (`m
 - **Teaching Mode & Speed presets**: Deliberate, Balanced, or Fast pacing, persistent custom instructions, and highlight-only Teaching Mode.
 - **DPAPI-encrypted API key storage**: Saved at `%LOCALAPPDATA%\GliderDesktop\settings.json` encrypted with your Windows account via DPAPI.
 
-## Emergency Stop
-- Click the top-left red **`● 00:00`** pill, OR
-- Slam your mouse cursor to the **top-left corner `(0, 0)`** of your primary monitor (`PyAutoGUI` failsafe).
+## Emergency Stop & Diagnostics
+- Click the top-left red **`● 00:00`** pill, OR press **`Ctrl+Shift+X`**.
+- Inside the launcher, **Diagnostics & Self-Test** provides **`Test Mouse`**, **`Test YouTube`**, **`Open Log`** (`%LOCALAPPDATA%\GliderDesktop\glider.log`), and live model/frame/action counters.
+- If a target window requires administrator rights (e.g., Task Manager or elevated Command Prompt), right-click `Glider.exe` → **Run as administrator**.
 
 ## Option 1: Download Prebuilt `Glider.exe` from GitHub Actions
 1. Open the **Actions** tab in this repository.

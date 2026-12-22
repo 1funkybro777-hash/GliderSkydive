@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QTextEdit,
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop_actions import DesktopActions, enable_dpi_awareness, is_admin
 from key_store import (
     clear_custom_api_key,
     get_custom_api_key,
@@ -44,7 +46,7 @@ from key_store import (
     save_custom_api_key,
     save_settings,
 )
-from live_agent import GliderLiveAgent
+from live_agent import LOG_PATH, GliderLiveAgent, write_log
 from overlay import GliderDesktopOverlay
 
 
@@ -381,7 +383,7 @@ class GliderMainWindow(QMainWindow):
         self._chk_screen.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_screen)
 
-        self._chk_teach = QCheckBox("Teaching Mode (highlight only, no auto-click)")
+        self._chk_teach = QCheckBox("Teaching Mode (OFF = full mouse & app control)")
         self._chk_teach.setChecked(bool(self._settings.get("teaching_mode", False)))
         self._chk_teach.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_teach)
@@ -429,7 +431,7 @@ class GliderMainWindow(QMainWindow):
         ci_row.addWidget(save_ci_btn)
         pref_l.addLayout(ci_row)
 
-        privacy = QLabel("Zero media retention — frames & audio stay in RAM only. Slam mouse to top-left corner or click red pill to stop.")
+        privacy = QLabel("Zero media retention — frames & audio stay in RAM only. Click red pill or press Ctrl+Shift+X to stop.")
         privacy.setObjectName("privacyNote")
         privacy.setWordWrap(True)
         pref_l.addWidget(privacy)
@@ -491,6 +493,56 @@ class GliderMainWindow(QMainWindow):
         key_l.addWidget(dpapi_note)
 
         layout.addWidget(key_card)
+
+        # ── Diagnostics & Self-Test card (launcher only, not overlay) ────────
+        diag_card = QFrame()
+        diag_card.setObjectName("card")
+        diag_l = QVBoxLayout(diag_card)
+        diag_l.setContentsMargins(16, 14, 16, 14)
+        diag_l.setSpacing(8)
+
+        diag_title = QLabel("Diagnostics & Self-Test")
+        diag_title.setObjectName("sectionTitle")
+        diag_l.addWidget(diag_title)
+
+        admin_txt = "Yes" if is_admin() else "No"
+        self._stats_label = QLabel(f"Model: —  |  Frames: 0  |  Actions: 0  |  Admin: {admin_txt}")
+        self._stats_label.setObjectName("muted")
+        diag_l.addWidget(self._stats_label)
+
+        test_row = QHBoxLayout()
+        test_row.setSpacing(6)
+        test_mouse_btn = QPushButton("Test Mouse")
+        test_mouse_btn.setObjectName("ghostBtn")
+        test_mouse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        test_mouse_btn.clicked.connect(self._run_mouse_test)
+
+        test_yt_btn = QPushButton("Test YouTube")
+        test_yt_btn.setObjectName("ghostBtn")
+        test_yt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        test_yt_btn.clicked.connect(self._run_youtube_test)
+
+        open_log_btn = QPushButton("Open Log")
+        open_log_btn.setObjectName("ghostBtn")
+        open_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_log_btn.clicked.connect(self._open_log_file)
+
+        test_row.addWidget(test_mouse_btn)
+        test_row.addWidget(test_yt_btn)
+        test_row.addWidget(open_log_btn)
+        diag_l.addLayout(test_row)
+
+        self._log_box = QPlainTextEdit()
+        self._log_box.setReadOnly(True)
+        self._log_box.setMaximumBlockCount(150)
+        self._log_box.setFixedHeight(110)
+        self._log_box.setPlaceholderText("Live tool calls, screen frames, and errors appear here...")
+        self._log_box.setStyleSheet(
+            "background-color: #0B192E; color: #CFE2FF; border: 1px solid #1E3A5F; "
+            "border-radius: 9px; padding: 6px; font-family: Consolas, monospace; font-size: 10px;"
+        )
+        diag_l.addWidget(self._log_box)
+        layout.addWidget(diag_card)
 
         # ── Footer ───────────────────────────────────────────────────────────
         footer = QLabel("Powered by Gemini Live 1 · Native Thinking Mode")
@@ -643,12 +695,55 @@ class GliderMainWindow(QMainWindow):
         agent.shapes_cleared.connect(self._overlay.clear_shapes)
         agent.error_occurred.connect(self._on_agent_error)
         agent.session_stopped.connect(self._on_session_stopped)
+        agent.log_event.connect(self._append_log)
+        agent.stats_changed.connect(self._update_stats)
 
+        self._log_box.clear()
         self._agent = agent
         self._overlay.show()
         self._set_running_ui(True)
         agent.start()
         self.showMinimized()
+
+    def _append_log(self, line: str) -> None:
+        self._log_box.appendPlainText(line)
+        sb = self._log_box.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _update_stats(self, data: dict) -> None:
+        admin_txt = "Yes" if is_admin() else "No"
+        teach = " | TEACHING ON" if data.get("teaching") else ""
+        self._stats_label.setText(
+            f"Model: {data.get('model', '—')}  |  Frames: {data.get('frames', 0)}  |  "
+            f"Actions: {data.get('tools', 0)}  |  Admin: {admin_txt}{teach}"
+        )
+
+    def _run_mouse_test(self) -> None:
+        self._clear_error()
+        report = DesktopActions(self._current_speed()).run_self_test()
+        for line in report.splitlines():
+            self._append_log(write_log(f"TEST: {line}"))
+        if "BLOCKED" in report or "FAIL" in report:
+            self._show_error("Self-test found an issue — check the log box below.")
+        QMessageBox.information(self, "Glider Self-Test", report)
+
+    def _run_youtube_test(self) -> None:
+        self._clear_error()
+        res = DesktopActions(self._current_speed()).open_url("https://www.youtube.com")
+        self._append_log(write_log(f"TEST YouTube -> {res}"))
+        if res.startswith("error:"):
+            self._show_error(f"Could not open YouTube: {res}")
+
+    def _open_log_file(self) -> None:
+        if not LOG_PATH.exists():
+            write_log("Log initialized")
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(LOG_PATH))  # type: ignore[attr-defined]
+            else:
+                QMessageBox.information(self, "Glider Log Path", str(LOG_PATH))
+        except Exception as exc:
+            self._show_error(f"Could not open log: {exc}")
 
     def _stop_session(self) -> None:
         if self._agent:
@@ -659,6 +754,7 @@ class GliderMainWindow(QMainWindow):
 
     def _on_agent_error(self, message: str) -> None:
         self._show_error(message)
+        self._append_log(write_log(f"ERROR: {message}"))
         self._overlay.set_bubble("Error — check Glider")
         self._restore_window()
 
@@ -691,7 +787,8 @@ class GliderMainWindow(QMainWindow):
 
 
 def main() -> int:
-    # Enable sharp rendering on Windows high-DPI laptop screens
+    # Set Per-Monitor DPI Awareness v2 BEFORE Qt so mss, Win32 mouse input, and UI share exact pixels
+    enable_dpi_awareness()
     if sys.platform == "win32":
         os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
     app = QApplication(sys.argv)
