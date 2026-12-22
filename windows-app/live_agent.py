@@ -1,0 +1,639 @@
+"""
+Background Gemini Live 1 Thinking Mode agent for Windows desktop.
+
+Runs an asyncio loop in a dedicated worker thread while emitting Qt signals
+to the transparent desktop overlay & launcher window:
+- Continuous 960px JPEG live screen feed (RAM-only, zero retention)
+- 16 kHz mono PCM mic input + 24 kHz mono PCM voice playback (sounddevice)
+- Native multi-step reasoning (`models/gemini-live-1`, thinkingLevel=LOW, NON_BLOCKING tools)
+- Automatic 1-shot fallback to `models/gemini-4-live` (fast mode)
+- Full mouse/keyboard/window/app/URL/drawing control with instant post-action frame push
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import queue
+import threading
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import sounddevice as sd
+import websockets
+from PySide6.QtCore import QObject, Signal
+
+from desktop_actions import DesktopActions
+from shape_math import generate_strokes
+from sketch_planner import generate_complex_strokes
+
+PRIMARY_MODEL = "models/gemini-live-1"
+FALLBACK_MODEL = "models/gemini-4-live"
+WS_ENDPOINT = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+
+def _prop(typ: str, desc: str) -> Dict[str, Any]:
+    return {"type": typ, "description": desc}
+
+
+def _fn(
+    name: str,
+    description: str,
+    props: Dict[str, Dict[str, Any]],
+    required: List[str],
+    non_blocking: bool,
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {"type": "OBJECT", "properties": props}
+    if required:
+        params["required"] = required
+    decl: Dict[str, Any] = {"name": name, "description": description, "parameters": params}
+    if non_blocking:
+        decl["behavior"] = "NON_BLOCKING"
+    return decl
+
+
+def build_setup_payload(
+    model: str,
+    enable_thinking: bool,
+    voice_name: str,
+    teaching_mode: bool,
+    speed_mode: str,
+    custom_instructions: str,
+) -> Dict[str, Any]:
+    point_item = {
+        "type": "OBJECT",
+        "properties": {"x": _prop("NUMBER", "X 0-1000"), "y": _prop("NUMBER", "Y 0-1000")},
+        "required": ["x", "y"],
+    }
+
+    tools = [
+        _fn(
+            "click",
+            "Click desktop at normalized 0-1000 coordinates.",
+            {
+                "x": _prop("NUMBER", "X 0-1000"),
+                "y": _prop("NUMBER", "Y 0-1000"),
+                "button": _prop("STRING", "left, right, or middle (default left)"),
+                "label": _prop("STRING", "Short action label"),
+            },
+            ["x", "y"],
+            enable_thinking,
+        ),
+        _fn(
+            "double_click",
+            "Double-click desktop at 0-1000 coordinates.",
+            {"x": _prop("NUMBER", "X 0-1000"), "y": _prop("NUMBER", "Y 0-1000"), "label": _prop("STRING", "Label")},
+            ["x", "y"],
+            enable_thinking,
+        ),
+        _fn(
+            "move_mouse",
+            "Move the mouse pointer smoothly to (x,y) without clicking.",
+            {"x": _prop("NUMBER", "X 0-1000"), "y": _prop("NUMBER", "Y 0-1000"), "label": _prop("STRING", "Label")},
+            ["x", "y"],
+            enable_thinking,
+        ),
+        _fn(
+            "drag",
+            "Drag mouse from (x1,y1) to (x2,y2) in 0-1000 coords.",
+            {
+                "x1": _prop("NUMBER", "Start X 0-1000"),
+                "y1": _prop("NUMBER", "Start Y 0-1000"),
+                "x2": _prop("NUMBER", "End X 0-1000"),
+                "y2": _prop("NUMBER", "End Y 0-1000"),
+                "durationMs": _prop("NUMBER", "Duration ms (default 420)"),
+                "label": _prop("STRING", "Label"),
+            },
+            ["x1", "y1", "x2", "y2"],
+            enable_thinking,
+        ),
+        _fn(
+            "scroll",
+            "Scroll active window: down, up, left, or right.",
+            {"direction": _prop("STRING", "down, up, left, or right"), "amount": _prop("NUMBER", "Steps 1-20 (default 5)")},
+            ["direction"],
+            enable_thinking,
+        ),
+        _fn(
+            "type_text",
+            "Type text into the focused field (supports Unicode & Hindi via clipboard paste).",
+            {"text": _prop("STRING", "Text to type"), "pressEnter": _prop("BOOLEAN", "Press Enter after typing")},
+            ["text"],
+            enable_thinking,
+        ),
+        _fn(
+            "hotkey",
+            "Press a key or keyboard shortcut, e.g. ['ctrl','t'], ['alt','tab'], ['win','d'], ['ctrl','l'], ['enter'].",
+            {"keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Keys in order"}},
+            ["keys"],
+            enable_thinking,
+        ),
+        _fn(
+            "open_app",
+            "Launch any Windows app (chrome, edge, notepad, paint, calculator, explorer, settings, installed apps, vscode, cmd, powershell, spotify, whatsapp, telegram, discord, etc.).",
+            {"appName": _prop("STRING", "App name")},
+            ["appName"],
+            enable_thinking,
+        ),
+        _fn(
+            "open_url",
+            "Open any URL directly in browser (FASTEST for YouTube: https://www.youtube.com/results?search_query=funny+video).",
+            {"url": _prop("STRING", "Full URL")},
+            ["url"],
+            enable_thinking,
+        ),
+        _fn("list_windows", "List currently open desktop window titles.", {}, [], enable_thinking),
+        _fn(
+            "focus_window",
+            "Bring an open window to the front by partial title match.",
+            {"title": _prop("STRING", "Partial window title")},
+            ["title"],
+            enable_thinking,
+        ),
+        _fn(
+            "draw_overlay",
+            "Draw non-blocking visual annotations over ANY Windows app (circle, oval, rect, arrow, text, heart, star, smiley, sun, flower, house, tree, car, cat).",
+            {
+                "shape": _prop("STRING", "Shape name"),
+                "x": _prop("NUMBER", "Center X 0-1000"),
+                "y": _prop("NUMBER", "Center Y 0-1000"),
+                "radius": _prop("NUMBER", "Radius 0-1000 (default 80)"),
+                "x1": _prop("NUMBER", "Start X for rect/arrow"),
+                "y1": _prop("NUMBER", "Start Y for rect/arrow"),
+                "x2": _prop("NUMBER", "End X for rect/arrow"),
+                "y2": _prop("NUMBER", "End Y for rect/arrow"),
+                "color": _prop("STRING", "Color name or #RRGGBB"),
+                "label": _prop("STRING", "Optional text label"),
+            },
+            ["shape"],
+            enable_thinking,
+        ),
+        _fn(
+            "draw_mouse",
+            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch, or raw points.",
+            {
+                "shape": _prop("STRING", "Template name or custom drawing description"),
+                "x": _prop("NUMBER", "Center X 0-1000 (default 500)"),
+                "y": _prop("NUMBER", "Center Y 0-1000 (default 500)"),
+                "radius": _prop("NUMBER", "Radius 0-1000 (default 220)"),
+                "points": {"type": "ARRAY", "items": point_item, "description": "Optional raw freehand points"},
+            },
+            [],
+            enable_thinking,
+        ),
+        _fn("clear_drawings", "Clear all drawn overlay shapes from the screen.", {}, [], enable_thinking),
+    ]
+
+    if teaching_mode:
+        mode_block = (
+            " TEACHING MODE ON: Never click, type, or run actions automatically. "
+            "Only use draw_overlay (circle, arrow, rect, text) to guide the user step by step."
+        )
+    else:
+        mode_block = (
+            " FULL AUTONOMOUS MODE (Skydive-style):\n"
+            "- NEVER stop after just opening an app! Keep chaining tools until the ENTIRE user request is visibly finished.\n"
+            "- For YouTube videos: call open_url('https://www.youtube.com/results?search_query=...') directly, then look at the live screen and click the first matching video!\n"
+            "- For complex or geometric drawings inside Paint/Whiteboard, ALWAYS call draw_mouse with the shape name/description (never manually guess polygon points).\n"
+            "- For Windows app uninstall, call open_app('installed apps') to open Windows Installed Apps settings."
+        )
+
+    pace = {"fast": "FAST", "deliberate": "DELIBERATE"}.get(speed_mode.lower(), "BALANCED")
+    custom_block = f" User custom instructions: {custom_instructions.strip()}" if custom_instructions.strip() else ""
+
+    system_text = (
+        "You are Glider, a fast autonomous Windows desktop AI agent with continuous live video vision, voice, and full mouse/keyboard control. "
+        "Reply naturally in the user's language (Hindi or English), keeping spoken updates brief (2-7 words) while acting continuously."
+        + mode_block
+        + f" Pace: {pace}."
+        + custom_block
+    )
+
+    gen_config: Dict[str, Any] = {
+        "responseModalities": ["AUDIO"],
+        "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name or "Puck"}}},
+    }
+    if enable_thinking:
+        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+    return {
+        "setup": {
+            "model": model,
+            "generationConfig": gen_config,
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "tools": [{"functionDeclarations": tools}],
+        }
+    }
+
+
+class GliderLiveAgent(QObject):
+    """Thread-safe controller bridging the asyncio Gemini Live loop to PySide6 UI/overlay."""
+
+    bubble_changed = Signal(str)
+    cursor_moved = Signal(float, float, str)
+    shape_added = Signal(dict)
+    shapes_cleared = Signal()
+    error_occurred = Signal(str)
+    session_stopped = Signal()
+
+    def __init__(
+        self,
+        api_key: str,
+        speak_replies: bool = True,
+        share_screen: bool = True,
+        teaching_mode: bool = False,
+        speed_mode: str = "balanced",
+        voice_name: str = "Puck",
+        custom_instructions: str = "",
+    ) -> None:
+        super().__init__()
+        self.api_key = api_key.strip()
+        self.speak_replies = speak_replies
+        self.share_screen = share_screen
+        self.teaching_mode = teaching_mode
+        self.speed_mode = speed_mode
+        self.voice_name = voice_name
+        self.custom_instructions = custom_instructions
+
+        self.actions = DesktopActions(speed_mode=speed_mode)
+        self._stop_event = threading.Event()
+        self._force_frame = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._text_queue: "queue.Queue[str]" = queue.Queue()
+        self._audio_out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=250)
+        self._playback_clear = threading.Event()
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_thread, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._playback_clear.set()
+        loop = self._loop
+        if loop and loop.is_running():
+            loop.call_soon_threadsafe(lambda: None)
+
+    def send_text(self, text: str) -> None:
+        t = text.strip()
+        if t and not self._stop_event.is_set():
+            self._text_queue.put(t)
+            self.bubble_changed.emit(f"Sent: {t[:22]}")
+
+    def _run_thread(self) -> None:
+        try:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            self._loop.run_until_complete(self._session_entry())
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(str(exc))
+        finally:
+            self._stop_event.set()
+            self.session_stopped.emit()
+
+    async def _session_entry(self) -> None:
+        # Try primary gemini-live-1 (Thinking Mode), fall back once to gemini-4-live (fast mode)
+        ok = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=True)
+        if not ok and not self._stop_event.is_set():
+            self.bubble_changed.emit("Switching model...")
+            await self._connect_and_loop(FALLBACK_MODEL, enable_thinking=False)
+
+    async def _connect_and_loop(self, model: str, enable_thinking: bool) -> bool:
+        encoded = urllib.parse.quote(self.api_key, safe="")
+        url = f"{WS_ENDPOINT}?key={encoded}"
+        setup_done = False
+
+        try:
+            async with websockets.connect(url, open_timeout=15, ping_interval=20, max_size=8 * 1024 * 1024) as ws:
+                self.bubble_changed.emit("Setting up...")
+                setup_payload = build_setup_payload(
+                    model=model,
+                    enable_thinking=enable_thinking,
+                    voice_name=self.voice_name,
+                    teaching_mode=self.teaching_mode,
+                    speed_mode=self.speed_mode,
+                    custom_instructions=self.custom_instructions,
+                )
+                await ws.send(json.dumps(setup_payload))
+
+                # Wait for setupComplete
+                raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                msg = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                if "error" in msg:
+                    err_msg = msg["error"].get("message", "Setup error")
+                    if model == FALLBACK_MODEL:
+                        self.error_occurred.emit(err_msg)
+                    return False
+                if "setupComplete" not in msg:
+                    return False
+
+                setup_done = True
+                self.bubble_changed.emit("Teaching Mode" if self.teaching_mode else "Listening")
+
+                # Start local audio playback worker thread
+                playback_thread = threading.Thread(target=self._audio_playback_loop, daemon=True)
+                playback_thread.start()
+
+                tasks = [
+                    asyncio.create_task(self._recv_loop(ws)),
+                    asyncio.create_task(self._text_sender_loop(ws)),
+                    asyncio.create_task(self._mic_sender_loop(ws)),
+                ]
+                if self.share_screen:
+                    tasks.append(asyncio.create_task(self._screen_sender_loop(ws)))
+
+                while not self._stop_event.is_set():
+                    if any(t.done() for t in tasks):
+                        break
+                    await asyncio.sleep(0.1)
+
+                for t in tasks:
+                    t.cancel()
+                return True
+        except Exception as exc:
+            if not self._stop_event.is_set() and (setup_done or model == FALLBACK_MODEL):
+                self.error_occurred.emit(str(exc))
+            return setup_done
+
+    async def _recv_loop(self, ws) -> None:
+        while not self._stop_event.is_set():
+            raw = await ws.recv()
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            try:
+                msg = json.loads(text)
+            except Exception:
+                continue
+
+            if "error" in msg:
+                self.error_occurred.emit(msg["error"].get("message", "Gemini Live error"))
+                return
+
+            sc = msg.get("serverContent")
+            if sc:
+                if sc.get("interrupted"):
+                    self._playback_clear.set()
+                status = sc.get("interactionStatus", "")
+                if status.endswith("IN_PROGRESS"):
+                    self.bubble_changed.emit("Thinking...")
+                elif status.endswith("IDLE"):
+                    self.bubble_changed.emit("Teaching Mode" if self.teaching_mode else "Listening")
+                for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                    b64 = ((part.get("inlineData") or {}).get("data")) or ""
+                    if b64 and self.speak_replies:
+                        try:
+                            self._audio_out_queue.put_nowait(base64.b64decode(b64))
+                        except queue.Full:
+                            pass
+
+            tool_call = msg.get("toolCall")
+            if tool_call:
+                for call in tool_call.get("functionCalls") or []:
+                    cid = call.get("id", "")
+                    name = call.get("name", "")
+                    args = call.get("args") or {}
+                    result = await asyncio.to_thread(self._execute_tool, name, args)
+                    # Do NOT include `scheduling` when thinkingLevel is LOW/MEDIUM/HIGH.
+                    await ws.send(json.dumps({
+                        "toolResponse": {
+                            "functionResponses": [{"id": cid, "name": name, "response": result}]
+                        }
+                    }))
+
+    async def _text_sender_loop(self, ws) -> None:
+        while not self._stop_event.is_set():
+            try:
+                text = self._text_queue.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(0.08)
+                continue
+            await ws.send(json.dumps({"realtimeInput": {"text": text}}))
+
+    async def _screen_sender_loop(self, ws) -> None:
+        last_sent = 0.0
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            min_gap = 0.25 if self._force_frame.is_set() else 0.95
+            if now - last_sent >= min_gap:
+                self._force_frame.clear()
+                last_sent = now
+                try:
+                    jpeg = await asyncio.to_thread(self.actions.capture_jpeg, 960, 70)
+                    await ws.send(json.dumps({
+                        "realtimeInput": {
+                            "video": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}
+                        }
+                    }))
+                except Exception:
+                    pass
+            await asyncio.sleep(0.12)
+
+    async def _mic_sender_loop(self, ws) -> None:
+        loop = asyncio.get_running_loop()
+        pcm_q: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=40)
+
+        def callback(indata, _frames, _time_info, _status) -> None:
+            if self._stop_event.is_set():
+                return
+            chunk = bytes(indata)
+            try:
+                loop.call_soon_threadsafe(lambda c=chunk: pcm_q.put_nowait(c) if not pcm_q.full() else None)
+            except Exception:
+                pass
+
+        try:
+            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=callback):
+                while not self._stop_event.is_set():
+                    try:
+                        chunk = await asyncio.wait_for(pcm_q.get(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        continue
+                    await ws.send(json.dumps({
+                        "realtimeInput": {
+                            "audio": {"mimeType": "audio/pcm;rate=16000", "data": base64.b64encode(chunk).decode("ascii")}
+                        }
+                    }))
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.error_occurred.emit(f"Microphone error: {exc}")
+
+    def _audio_playback_loop(self) -> None:
+        try:
+            with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as stream:
+                while not self._stop_event.is_set():
+                    if self._playback_clear.is_set():
+                        self._playback_clear.clear()
+                        while not self._audio_out_queue.empty():
+                            try:
+                                self._audio_out_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                        continue
+                    try:
+                        pcm = self._audio_out_queue.get(timeout=0.1)
+                        stream.write(np.frombuffer(pcm, dtype=np.int16))
+                    except queue.Empty:
+                        continue
+        except Exception:
+            pass
+
+    def _execute_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "draw_overlay":
+            ok = self._handle_draw_overlay(args)
+            return {"status": "drawn" if ok else "invalid_shape"}
+        if name == "clear_drawings":
+            self.shapes_cleared.emit()
+            self.bubble_changed.emit("Cleared")
+            return {"status": "cleared"}
+        if name == "list_windows":
+            return {"status": "ok", "active": self.actions.get_active_window_title(), "windows": self.actions.list_windows()}
+
+        if self.teaching_mode:
+            return {"blocked": "teaching_mode", "hint": "Use draw_overlay to guide the user instead of clicking."}
+
+        try:
+            if name == "click":
+                px, py = self.actions.click(args.get("x", 500), args.get("y", 500), str(args.get("button", "left")))
+                self.cursor_moved.emit(px, py, str(args.get("label", "Click")))
+                self._force_frame.set()
+                return {"status": "ok", "activeWindow": self.actions.get_active_window_title()}
+            if name == "double_click":
+                px, py = self.actions.double_click(args.get("x", 500), args.get("y", 500))
+                self.cursor_moved.emit(px, py, str(args.get("label", "Double click")))
+                self._force_frame.set()
+                return {"status": "ok"}
+            if name == "move_mouse":
+                px, py = self.actions.move_mouse(args.get("x", 500), args.get("y", 500))
+                self.cursor_moved.emit(px, py, str(args.get("label", "Point")))
+                return {"status": "ok"}
+            if name == "drag":
+                px, py = self.actions.drag(args.get("x1", 500), args.get("y1", 600), args.get("x2", 500), args.get("y2", 300), float(args.get("durationMs", 420)))
+                self.cursor_moved.emit(px, py, str(args.get("label", "Drag")))
+                self._force_frame.set()
+                return {"status": "ok"}
+            if name == "scroll":
+                d = self.actions.scroll(str(args.get("direction", "down")), int(args.get("amount", 5)))
+                self.bubble_changed.emit(f"Scroll {d}")
+                self._force_frame.set()
+                return {"status": "ok", "direction": d}
+            if name == "type_text":
+                txt = str(args.get("text", ""))
+                self.bubble_changed.emit(txt[:24])
+                res = self.actions.type_text(txt, bool(args.get("pressEnter", False)))
+                self._force_frame.set()
+                return {"result": res}
+            if name == "hotkey":
+                combo = self.actions.hotkey(list(args.get("keys") or []))
+                self.bubble_changed.emit(combo)
+                self._force_frame.set()
+                return {"status": "ok", "combo": combo}
+            if name == "open_app":
+                app = str(args.get("appName", ""))
+                self.bubble_changed.emit(f"Open {app[:18]}")
+                res = self.actions.open_app(app)
+                time.sleep(max(0.8, self.actions.settle_s() + 0.35))
+                self._force_frame.set()
+                return {"result": res, "activeWindow": self.actions.get_active_window_title()}
+            if name == "open_url":
+                url = str(args.get("url", ""))
+                self.bubble_changed.emit("Opening link")
+                res = self.actions.open_url(url)
+                time.sleep(max(1.0, self.actions.settle_s() + 0.5))
+                self._force_frame.set()
+                return {"result": res, "activeWindow": self.actions.get_active_window_title()}
+            if name == "focus_window":
+                res = self.actions.focus_window(str(args.get("title", "")))
+                self._force_frame.set()
+                return {"result": res}
+            if name == "draw_mouse":
+                return self._handle_draw_mouse(args)
+            return {"error": f"unknown_tool:{name}"}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def _handle_draw_mouse(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        raw_shape = str(args.get("shape", "")).strip()
+        raw_pts = args.get("points") or []
+        if not raw_shape and isinstance(raw_pts, list) and len(raw_pts) >= 2:
+            pts = [self.actions.norm_to_px(float(p["x"]), float(p["y"])) for p in raw_pts if isinstance(p, dict) and "x" in p and "y" in p]
+            done = self.actions.draw_strokes([pts], is_cancelled=self._stop_event.is_set)
+            return {"status": "drawn_path", "strokes": done}
+
+        nx = float(args.get("x", 500))
+        ny = float(args.get("y", 500))
+        rad = float(args.get("radius", 220))
+        cx, cy = self.actions.norm_to_px(nx, ny)
+        r = max(24.0, (max(20.0, min(460.0, rad)) / 1000.0) * min(self.actions.screen_w, self.actions.screen_h))
+
+        self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
+        built_in = self.actions.draw_built_in_or_check(raw_shape, nx, ny, rad)
+        if built_in:
+            strokes = built_in
+            source = f"template:{raw_shape}"
+        else:
+            strokes, err = generate_complex_strokes(self.api_key, raw_shape, cx, cy, r, r)
+            if not strokes:
+                return {"error": err or "sketch_failed"}
+            source = "ai_vector"
+
+        done = self.actions.draw_strokes(
+            strokes,
+            step_sleep_s=0.006,
+            on_progress=lambda px, py: self.cursor_moved.emit(px, py, "Drawing..."),
+            is_cancelled=self._stop_event.is_set,
+        )
+        self._force_frame.set()
+        return {"status": "drawn", "source": source, "strokesCompleted": done}
+
+    def _handle_draw_overlay(self, args: Dict[str, Any]) -> bool:
+        kind = str(args.get("shape", "")).strip().lower()
+        color = str(args.get("color", "#FF453A"))
+        label = str(args.get("label", "")).strip()
+        min_dim = min(self.actions.screen_w, self.actions.screen_h)
+
+        if kind == "circle":
+            cx, cy = self.actions.norm_to_px(args.get("x", 500), args.get("y", 500))
+            r = max(12.0, (float(args.get("radius", 80)) / 1000.0) * min_dim)
+            self.shape_added.emit({"kind": "circle", "cx": cx, "cy": cy, "r": r, "color": color, "label": label})
+            return True
+        if kind in ("oval", "ellipse"):
+            cx, cy = self.actions.norm_to_px(args.get("x", 500), args.get("y", 500))
+            base_r = (float(args.get("radius", 90)) / 1000.0) * min_dim
+            self.shape_added.emit({"kind": "oval", "cx": cx, "cy": cy, "rx": base_r * 1.25, "ry": base_r * 0.85, "color": color, "label": label})
+            return True
+        if kind in ("rect", "box", "rectangle"):
+            x1, y1 = self.actions.norm_to_px(args.get("x1", 250), args.get("y1", 250))
+            x2, y2 = self.actions.norm_to_px(args.get("x2", 750), args.get("y2", 650))
+            self.shape_added.emit({"kind": "rect", "l": min(x1, x2), "t": min(y1, y2), "r": max(x1, x2), "b": max(y1, y2), "color": color, "label": label})
+            return True
+        if kind == "arrow":
+            x1, y1 = self.actions.norm_to_px(args.get("x1", 250), args.get("y1", 500))
+            x2, y2 = self.actions.norm_to_px(args.get("x2", 750), args.get("y2", 500))
+            self.shape_added.emit({"kind": "arrow", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "color": color, "label": label})
+            return True
+        if kind in ("text", "label", "callout"):
+            if not label:
+                return False
+            x, y = self.actions.norm_to_px(args.get("x", 500), args.get("y", 350))
+            self.shape_added.emit({"kind": "text", "x": x, "y": y, "color": color, "label": label})
+            return True
+
+        cx, cy = self.actions.norm_to_px(args.get("x", 500), args.get("y", 500))
+        r = max(20.0, (float(args.get("radius", 140)) / 1000.0) * min_dim)
+        strokes = generate_strokes(kind, cx, cy, r, r)
+        self.shape_added.emit({"kind": "multistroke", "strokes": strokes, "bx": cx - r, "by": cy - r - 28, "color": color, "label": label})
+        return True

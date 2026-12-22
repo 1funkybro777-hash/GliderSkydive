@@ -1,0 +1,59 @@
+name: Build Glider Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'windows-app/**'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'windows-app/requirements.txt'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Generate build-time API key config
+        shell: pwsh
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          $jsonKey = ConvertTo-Json -InputObject ([string]$env:GEMINI_API_KEY)
+          Set-Content -Path "_build_config.py" -Value "GEMINI_API_KEY = $jsonKey" -Encoding utf8
+
+      - name: Build Glider.exe with PyInstaller
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name Glider `
+            --icon=assets/glider.ico `
+            --add-data="assets;assets" `
+            --hidden-import=sounddevice `
+            --hidden-import=_sounddevice_data `
+            --hidden-import=websockets `
+            --hidden-import=PIL._tkinter_finder `
+            --collect-data sounddevice `
+            main.py
+
+      - name: Upload Glider EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glider-windows-exe
+          path: windows-app/dist/Glider.exe
+          if-no-files-found: error

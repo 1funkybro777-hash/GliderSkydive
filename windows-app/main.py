@@ -1,0 +1,707 @@
+"""
+Glider Desktop — native Windows companion to Glider Android.
+
+PySide6 launcher styled to match Glider's deep-navy / cobalt / electric-blue
+brand palette and wings logo. Starts the background Gemini Live 1 agent with
+a minimal click-through overlay (red ● 00:00 stop pill + smooth vector canvas
++ gliding cursor bubble), DPAPI-encrypted API key storage, and zero media
+retention.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from key_store import (
+    clear_custom_api_key,
+    get_custom_api_key,
+    get_default_api_key,
+    load_settings,
+    masked_preview,
+    resolve_api_key,
+    save_custom_api_key,
+    save_settings,
+)
+from live_agent import GliderLiveAgent
+from overlay import GliderDesktopOverlay
+
+
+def _resource_path(relative: str) -> Path:
+    """Resolves bundled asset paths both in dev mode and inside PyInstaller EXE."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base) / relative
+    return Path(__file__).resolve().parent / relative
+
+
+APP_QSS = """
+QMainWindow, QWidget#rootWidget {
+    background-color: #EEF3FB;
+}
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+QWidget#scrollBody {
+    background: transparent;
+}
+QFrame#heroCard {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #071B38,
+        stop: 0.6 #0B2A5B,
+        stop: 1 #0E3B7E
+    );
+    border-radius: 20px;
+}
+QFrame#card {
+    background-color: #FFFFFF;
+    border: 1px solid #DCE5F4;
+    border-radius: 16px;
+}
+QLabel#heroTitle {
+    color: #FFFFFF;
+    font-size: 24px;
+    font-weight: 800;
+}
+QLabel#heroSub {
+    color: #B9D4FF;
+    font-size: 12px;
+}
+QLabel#sectionTitle {
+    color: #0B1F3A;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#muted {
+    color: #5C6F8C;
+    font-size: 11px;
+}
+QLabel#fieldLabel {
+    color: #243855;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#privacyNote {
+    color: #047857;
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#errorBanner {
+    color: #991B1B;
+    background-color: #FEF2F2;
+    border: 1px solid #FECACA;
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#primaryStart {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #005AE0,
+        stop: 1 #0088FF
+    );
+    color: #FFFFFF;
+    border: none;
+    border-radius: 13px;
+    font-size: 15px;
+    font-weight: 800;
+    padding: 13px 20px;
+}
+QPushButton#primaryStart:hover {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #004EC4,
+        stop: 1 #0077E6
+    );
+}
+QPushButton#primaryStop {
+    background-color: #DC2626;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 13px;
+    font-size: 15px;
+    font-weight: 800;
+    padding: 13px 20px;
+}
+QPushButton#primaryStop:hover {
+    background-color: #B91C1C;
+}
+QPushButton#segBtn {
+    background-color: #F1F5FC;
+    color: #365075;
+    border: 1px solid #D5E0F2;
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#segBtn:checked {
+    background-color: #005AE0;
+    color: #FFFFFF;
+    border: 1px solid #005AE0;
+}
+QPushButton#actionBtn {
+    background-color: #0B2A5B;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#actionBtn:hover {
+    background-color: #005AE0;
+}
+QPushButton#ghostBtn {
+    background-color: #F1F5FC;
+    color: #243855;
+    border: 1px solid #D5E0F2;
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#ghostBtn:hover {
+    background-color: #E4ECF9;
+}
+QLineEdit, QTextEdit {
+    background-color: #F8FAFE;
+    color: #0B1F3A;
+    border: 1px solid #CFDBEF;
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+QLineEdit:focus, QTextEdit:focus {
+    border: 1.5px solid #0088FF;
+    background-color: #FFFFFF;
+}
+QCheckBox {
+    color: #1B2E4B;
+    font-size: 13px;
+    font-weight: 600;
+    spacing: 10px;
+}
+QCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1.5px solid #9DB3D6;
+    background: #F8FAFE;
+}
+QCheckBox::indicator:checked {
+    background: #005AE0;
+    border-color: #005AE0;
+}
+QLabel#footer {
+    color: #5C6F8C;
+    font-size: 11px;
+    font-weight: 600;
+}
+"""
+
+
+def _rounded_logo_pixmap(path: Path, size: int = 58) -> QPixmap:
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(0, 0, size, size, 14, 14)
+    painter.setClipPath(clip)
+    painter.fillRect(0, 0, size, size, QColor("#FFFFFF"))
+    if path.exists():
+        src = QPixmap(str(path))
+        if not src.isNull():
+            pad = 6
+            scaled = src.scaled(
+                QSize(size - pad * 2, size - pad * 2),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            x = (size - scaled.width()) // 2
+            y = (size - scaled.height()) // 2
+            painter.drawPixmap(x, y, scaled)
+    painter.end()
+    return out
+
+
+class GliderMainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Glider Desktop")
+        self.setMinimumSize(460, 680)
+        self.resize(480, 760)
+
+        icon_path = _resource_path("assets/glider.ico")
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self._settings = load_settings()
+        self._agent: Optional[GliderLiveAgent] = None
+        self._overlay = GliderDesktopOverlay(on_stop=self._stop_session)
+
+        self._build_ui()
+        self._refresh_key_status()
+        self._set_running_ui(False)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("rootWidget")
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setObjectName("scrollBody")
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        # ── Hero header ──────────────────────────────────────────────────────
+        hero = QFrame()
+        hero.setObjectName("heroCard")
+        hero_l = QVBoxLayout(hero)
+        hero_l.setContentsMargins(18, 18, 18, 18)
+        hero_l.setSpacing(14)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+
+        logo_lbl = QLabel()
+        logo_lbl.setFixedSize(58, 58)
+        logo_lbl.setPixmap(_rounded_logo_pixmap(_resource_path("assets/glider_mark.png"), 58))
+        top_row.addWidget(logo_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("Glider Desktop")
+        title.setObjectName("heroTitle")
+        sub = QLabel("Live vision, voice & autonomous Windows control")
+        sub.setObjectName("heroSub")
+        title_col.addWidget(title)
+        title_col.addWidget(sub)
+        top_row.addLayout(title_col, 1)
+
+        self._status_pill = QLabel("● Ready")
+        self._status_pill.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self._status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_pill.setFixedHeight(26)
+        top_row.addWidget(self._status_pill, 0, Qt.AlignmentFlag.AlignTop)
+
+        hero_l.addLayout(top_row)
+
+        self._toggle_btn = QPushButton("Start Glider")
+        self._toggle_btn.setObjectName("primaryStart")
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.clicked.connect(self._on_toggle_clicked)
+        hero_l.addWidget(self._toggle_btn)
+
+        layout.addWidget(hero)
+
+        # ── Inline error banner (hidden unless an error occurs) ──────────────
+        self._error_banner = QLabel("")
+        self._error_banner.setObjectName("errorBanner")
+        self._error_banner.setWordWrap(True)
+        self._error_banner.setVisible(False)
+        layout.addWidget(self._error_banner)
+
+        # ── Active-only live command box ─────────────────────────────────────
+        self._cmd_card = QFrame()
+        self._cmd_card.setObjectName("card")
+        cmd_l = QVBoxLayout(self._cmd_card)
+        cmd_l.setContentsMargins(14, 12, 14, 12)
+        cmd_l.setSpacing(8)
+        cmd_title = QLabel("Send live command")
+        cmd_title.setObjectName("sectionTitle")
+        cmd_l.addWidget(cmd_title)
+
+        cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(8)
+        self._cmd_input = QLineEdit()
+        self._cmd_input.setPlaceholderText("e.g. YouTube par funny video chala do")
+        self._cmd_input.returnPressed.connect(self._send_live_command)
+        send_btn = QPushButton("Send")
+        send_btn.setObjectName("actionBtn")
+        send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        send_btn.clicked.connect(self._send_live_command)
+        cmd_row.addWidget(self._cmd_input, 1)
+        cmd_row.addWidget(send_btn)
+        cmd_l.addLayout(cmd_row)
+        self._cmd_card.setVisible(False)
+        layout.addWidget(self._cmd_card)
+
+        # ── Controls & Preferences card ──────────────────────────────────────
+        pref_card = QFrame()
+        pref_card.setObjectName("card")
+        pref_l = QVBoxLayout(pref_card)
+        pref_l.setContentsMargins(16, 14, 16, 14)
+        pref_l.setSpacing(10)
+
+        pref_title = QLabel("Agent Settings")
+        pref_title.setObjectName("sectionTitle")
+        pref_l.addWidget(pref_title)
+
+        self._chk_speak = QCheckBox("Speak replies (24 kHz voice output)")
+        self._chk_speak.setChecked(bool(self._settings.get("speak_replies", True)))
+        self._chk_speak.toggled.connect(self._persist_settings)
+        pref_l.addWidget(self._chk_speak)
+
+        self._chk_screen = QCheckBox("Live screen vision (RAM-only 960px stream)")
+        self._chk_screen.setChecked(bool(self._settings.get("share_screen", True)))
+        self._chk_screen.toggled.connect(self._persist_settings)
+        pref_l.addWidget(self._chk_screen)
+
+        self._chk_teach = QCheckBox("Teaching Mode (highlight only, no auto-click)")
+        self._chk_teach.setChecked(bool(self._settings.get("teaching_mode", False)))
+        self._chk_teach.toggled.connect(self._persist_settings)
+        pref_l.addWidget(self._chk_teach)
+
+        speed_lbl = QLabel("Cursor & action speed")
+        speed_lbl.setObjectName("fieldLabel")
+        pref_l.addWidget(speed_lbl)
+
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(6)
+        self._speed_group = QButtonGroup(self)
+        self._speed_group.setExclusive(True)
+        current_speed = str(self._settings.get("speed_mode", "balanced")).lower()
+        self._speed_buttons: dict[str, QPushButton] = {}
+        for key, label in (("deliberate", "Deliberate"), ("balanced", "Balanced"), ("fast", "Fast")):
+            btn = QPushButton(label)
+            btn.setObjectName("segBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setChecked(key == current_speed)
+            btn.clicked.connect(lambda _checked, k=key: self._set_speed(k))
+            self._speed_group.addButton(btn)
+            self._speed_buttons[key] = btn
+            speed_row.addWidget(btn)
+        if not any(b.isChecked() for b in self._speed_buttons.values()):
+            self._speed_buttons["balanced"].setChecked(True)
+        pref_l.addLayout(speed_row)
+
+        ci_lbl = QLabel("Custom instructions (saved across sessions)")
+        ci_lbl.setObjectName("fieldLabel")
+        pref_l.addWidget(ci_lbl)
+
+        self._ci_edit = QTextEdit()
+        self._ci_edit.setPlaceholderText("e.g. Reply in Hindi, prefer Chrome for web links...")
+        self._ci_edit.setFixedHeight(68)
+        self._ci_edit.setPlainText(str(self._settings.get("custom_instructions", "")))
+        pref_l.addWidget(self._ci_edit)
+
+        ci_row = QHBoxLayout()
+        ci_row.addStretch(1)
+        save_ci_btn = QPushButton("Save instructions")
+        save_ci_btn.setObjectName("actionBtn")
+        save_ci_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_ci_btn.clicked.connect(self._save_custom_instructions)
+        ci_row.addWidget(save_ci_btn)
+        pref_l.addLayout(ci_row)
+
+        privacy = QLabel("Zero media retention — frames & audio stay in RAM only. Slam mouse to top-left corner or click red pill to stop.")
+        privacy.setObjectName("privacyNote")
+        privacy.setWordWrap(True)
+        pref_l.addWidget(privacy)
+
+        layout.addWidget(pref_card)
+
+        # ── Encrypted Gemini API Key card ────────────────────────────────────
+        key_card = QFrame()
+        key_card.setObjectName("card")
+        key_l = QVBoxLayout(key_card)
+        key_l.setContentsMargins(16, 14, 16, 14)
+        key_l.setSpacing(8)
+
+        key_header = QHBoxLayout()
+        key_title = QLabel("Gemini API Key")
+        key_title.setObjectName("sectionTitle")
+        self._key_badge = QLabel("Checking...")
+        self._key_badge.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        key_header.addWidget(key_title)
+        key_header.addStretch(1)
+        key_header.addWidget(self._key_badge)
+        key_l.addLayout(key_header)
+
+        self._key_preview = QLabel("")
+        self._key_preview.setObjectName("muted")
+        key_l.addWidget(self._key_preview)
+
+        key_input_row = QHBoxLayout()
+        key_input_row.setSpacing(6)
+        self._key_input = QLineEdit()
+        self._key_input.setPlaceholderText("Paste AIza... Gemini API key")
+        self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._show_key_btn = QPushButton("Show")
+        self._show_key_btn.setObjectName("ghostBtn")
+        self._show_key_btn.setCheckable(True)
+        self._show_key_btn.toggled.connect(self._toggle_key_visibility)
+        key_input_row.addWidget(self._key_input, 1)
+        key_input_row.addWidget(self._show_key_btn)
+        key_l.addLayout(key_input_row)
+
+        key_btn_row = QHBoxLayout()
+        key_btn_row.setSpacing(8)
+        save_key_btn = QPushButton("Save key")
+        save_key_btn.setObjectName("actionBtn")
+        save_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_key_btn.clicked.connect(self._save_api_key)
+        self._clear_key_btn = QPushButton("Clear")
+        self._clear_key_btn.setObjectName("ghostBtn")
+        self._clear_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_key_btn.clicked.connect(self._clear_api_key)
+        key_btn_row.addWidget(save_key_btn)
+        key_btn_row.addWidget(self._clear_key_btn)
+        key_btn_row.addStretch(1)
+        key_l.addLayout(key_btn_row)
+
+        dpapi_note = QLabel("Encrypted with Windows DPAPI (bound to your Windows user account).")
+        dpapi_note.setObjectName("muted")
+        dpapi_note.setWordWrap(True)
+        key_l.addWidget(dpapi_note)
+
+        layout.addWidget(key_card)
+
+        # ── Footer ───────────────────────────────────────────────────────────
+        footer = QLabel("Powered by Gemini Live 1 · Native Thinking Mode")
+        footer.setObjectName("footer")
+        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(footer)
+        layout.addStretch(1)
+
+        scroll.setWidget(body)
+        root_layout.addWidget(scroll)
+        self.setCentralWidget(root)
+
+    def _current_speed(self) -> str:
+        for k, btn in self._speed_buttons.items():
+            if btn.isChecked():
+                return k
+        return "balanced"
+
+    def _set_speed(self, speed: str) -> None:
+        self._settings["speed_mode"] = speed
+        save_settings(self._settings)
+        if self._agent:
+            self._agent.actions.set_speed_mode(speed)
+
+    def _persist_settings(self) -> None:
+        self._settings["speak_replies"] = self._chk_speak.isChecked()
+        self._settings["share_screen"] = self._chk_screen.isChecked()
+        self._settings["teaching_mode"] = self._chk_teach.isChecked()
+        self._settings["speed_mode"] = self._current_speed()
+        save_settings(self._settings)
+
+    def _save_custom_instructions(self) -> None:
+        self._settings["custom_instructions"] = self._ci_edit.toPlainText().strip()
+        save_settings(self._settings)
+        self._clear_error()
+        QMessageBox.information(self, "Glider", "Custom instructions saved.")
+
+    def _toggle_key_visibility(self, checked: bool) -> None:
+        self._key_input.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+        self._show_key_btn.setText("Hide" if checked else "Show")
+
+    def _save_api_key(self) -> None:
+        raw = self._key_input.text().strip()
+        if not raw:
+            QMessageBox.warning(self, "Glider", "Please enter a Gemini API key first.")
+            return
+        try:
+            save_custom_api_key(raw)
+        except Exception as exc:
+            self._show_error(f"Could not encrypt API key: {exc}")
+            return
+        self._key_input.clear()
+        self._clear_error()
+        self._refresh_key_status()
+
+    def _clear_api_key(self) -> None:
+        clear_custom_api_key()
+        self._key_input.clear()
+        self._refresh_key_status()
+
+    def _refresh_key_status(self) -> None:
+        custom = get_custom_api_key()
+        default = get_default_api_key()
+        if custom:
+            self._key_badge.setText("Custom key")
+            self._key_badge.setStyleSheet(
+                "color: #047857; background: #ECFDF5; border: 1px solid #A7F3D0; "
+                "border-radius: 9px; padding: 3px 9px;"
+            )
+            self._key_preview.setText(f"Active key: {masked_preview(custom)}")
+            self._clear_key_btn.setText("Use built-in" if default else "Clear")
+            self._clear_key_btn.setEnabled(True)
+        elif default:
+            self._key_badge.setText("Built-in key")
+            self._key_badge.setStyleSheet(
+                "color: #005AE0; background: #EFF6FF; border: 1px solid #BFDBFE; "
+                "border-radius: 9px; padding: 3px 9px;"
+            )
+            self._key_preview.setText(f"Active key: {masked_preview(default)}")
+            self._clear_key_btn.setText("Clear")
+            self._clear_key_btn.setEnabled(False)
+        else:
+            self._key_badge.setText("Missing")
+            self._key_badge.setStyleSheet(
+                "color: #B91C1C; background: #FEF2F2; border: 1px solid #FECACA; "
+                "border-radius: 9px; padding: 3px 9px;"
+            )
+            self._key_preview.setText("Add your Gemini API key to start Glider.")
+            self._clear_key_btn.setText("Clear")
+            self._clear_key_btn.setEnabled(False)
+
+    def _show_error(self, message: str) -> None:
+        self._error_banner.setText(message)
+        self._error_banner.setVisible(True)
+
+    def _clear_error(self) -> None:
+        self._error_banner.setText("")
+        self._error_banner.setVisible(False)
+
+    def _set_running_ui(self, running: bool) -> None:
+        if running:
+            self._status_pill.setText("● Active")
+            self._status_pill.setStyleSheet(
+                "color: #FFFFFF; background: #10B981; border-radius: 13px; padding: 0 12px;"
+            )
+            self._toggle_btn.setText("Stop Glider")
+            self._toggle_btn.setObjectName("primaryStop")
+            self._cmd_card.setVisible(True)
+        else:
+            self._status_pill.setText("● Ready")
+            self._status_pill.setStyleSheet(
+                "color: #D7E8FF; background: rgba(255,255,255,0.16); border-radius: 13px; padding: 0 12px;"
+            )
+            self._toggle_btn.setText("Start Glider")
+            self._toggle_btn.setObjectName("primaryStart")
+            self._cmd_card.setVisible(False)
+        # Re-polish button so QSS switches cleanly between #primaryStart and #primaryStop
+        self._toggle_btn.style().unpolish(self._toggle_btn)
+        self._toggle_btn.style().polish(self._toggle_btn)
+
+    def _on_toggle_clicked(self) -> None:
+        if self._agent and self._agent.is_running:
+            self._stop_session()
+        else:
+            self._start_session()
+
+    def _start_session(self) -> None:
+        self._clear_error()
+        api_key = resolve_api_key()
+        if not api_key:
+            self._show_error("Gemini API key is missing. Add one in the API Key card below.")
+            return
+
+        self._persist_settings()
+        self._settings["custom_instructions"] = self._ci_edit.toPlainText().strip()
+        save_settings(self._settings)
+
+        agent = GliderLiveAgent(
+            api_key=api_key,
+            speak_replies=self._chk_speak.isChecked(),
+            share_screen=self._chk_screen.isChecked(),
+            teaching_mode=self._chk_teach.isChecked(),
+            speed_mode=self._current_speed(),
+            voice_name=str(self._settings.get("voice_name", "Puck")),
+            custom_instructions=str(self._settings.get("custom_instructions", "")),
+        )
+        agent.bubble_changed.connect(self._overlay.set_bubble)
+        agent.cursor_moved.connect(self._overlay.move_cursor)
+        agent.shape_added.connect(self._overlay.add_shape)
+        agent.shapes_cleared.connect(self._overlay.clear_shapes)
+        agent.error_occurred.connect(self._on_agent_error)
+        agent.session_stopped.connect(self._on_session_stopped)
+
+        self._agent = agent
+        self._overlay.show()
+        self._set_running_ui(True)
+        agent.start()
+        self.showMinimized()
+
+    def _stop_session(self) -> None:
+        if self._agent:
+            self._agent.stop()
+        self._overlay.hide()
+        self._set_running_ui(False)
+        self._restore_window()
+
+    def _on_agent_error(self, message: str) -> None:
+        self._show_error(message)
+        self._overlay.set_bubble("Error — check Glider")
+        self._restore_window()
+
+    def _on_session_stopped(self) -> None:
+        self._overlay.hide()
+        self._set_running_ui(False)
+        self._agent = None
+        self._restore_window()
+
+    def _restore_window(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _send_live_command(self) -> None:
+        text = self._cmd_input.text().strip()
+        if not text:
+            return
+        if self._agent and self._agent.is_running:
+            self._agent.send_text(text)
+            self._cmd_input.clear()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._agent and self._agent.is_running:
+            self._agent.stop()
+        self._overlay.hide()
+        super().closeEvent(event)
+
+
+def main() -> int:
+    # Enable sharp rendering on Windows high-DPI laptop screens
+    if sys.platform == "win32":
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    app = QApplication(sys.argv)
+    app.setApplicationName("Glider Desktop")
+    app.setStyleSheet(APP_QSS)
+
+    win = GliderMainWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

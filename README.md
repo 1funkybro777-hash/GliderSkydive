@@ -1,20 +1,16 @@
-# Glider — Background Gemini Agent for Android
+# Glider — Autonomous Gemini Live 1 Agent (Android & Windows)
 
-A background-only native **Android (Kotlin)** agent powered by **Gemini 4 Live** (`gemini-4-live`).
+A native background agent for both **Android phones** and **Windows laptops**, powered by **Gemini Live 1** (`models/gemini-live-1` with native Thinking Mode and automatic fallback to `models/gemini-4-live`).
 
-Unlike a web mockup or simulated phone interface, Glider runs in the **background** over your real Android OS:
+- **Android (`android-app/`)**: Native Kotlin agent with `MediaProjection` live screen streaming, 16 kHz / 24 kHz voice I/O, `AccessibilityService` control, smooth parametric & AI vector drawing, Teaching Mode, encrypted Keystore API key entry, and a clean floating overlay (`● 00:00` stop pill + gliding cursor).
+- **Windows (`windows-app/`)**: Native Python/PySide6 desktop agent with `mss` RAM-only 960px screen vision, `sounddevice` voice I/O, `pyautogui` / Unicode-safe typing / Start Menu app launching, DPAPI-encrypted API key storage, and the same clean floating overlay.
 
-- **One-tap launch (`MainActivity.kt`)**: Shows only a cobalt-blue **GO** button. Once permissions are granted, it minimizes itself (`moveTaskToBack(true)`).
-- **Floating system overlay (`GliderOverlayManager.kt`)**: Renders a clickable red live timer pill (`● 00:00`) and a non-touch-blocking gliding cursor + caption bubble over **any real Android app**.
-- **Real background service (`GliderAgentService.kt`)**: Captures live screen frames via `MediaProjection` (`≤ 1 FPS`), streams `16 kHz` PCM microphone audio via `AudioRecord`, and plays back `24 kHz` PCM voice responses via `AudioTrack`.
-- **Real OS control (`GliderAccessibilityService.kt`)**: Injects touch taps, swipe/drag gestures, text input (`ACTION_SET_TEXT`), navigation (`HOME`/`BACK`), and launches installed apps (Camera, Instagram, Chrome, Photos, Settings, etc.).
-- **Direct Gemini 4 Live client (`GeminiLiveClient.kt`)**: Connects to `gemini-4-live` via OkHttp WebSocket (`v1beta BidiGenerateContent`) with real function-calling tools.
+## Downloads from GitHub Actions
 
-## Get the Android APK from GitHub
+1. Open the **Actions** tab in this repository.
+2. Optionally add a repository secret named **`GEMINI_API_KEY`** under **Settings → Secrets and variables → Actions** (you can also enter or update your key directly inside either app).
+3. Download:
+   - **Android APK**: **`glider-android-apk`** from **Build Glider Android APK**
+   - **Windows EXE**: **`glider-windows-exe`** from **Build Glider Windows EXE**
 
-1. Push/sync this repository to GitHub.
-2. Optionally, in your GitHub repository go to **Settings → Secrets and variables → Actions** and add a secret named **`GEMINI_API_KEY`** (you can also enter or update your Gemini API key directly inside the app under **API Key** without rebuilding the APK).
-3. Open the **Actions** tab and run **Build Glider Android APK**.
-4. Download the **`glider-android-apk`** artifact and install `app-debug.apk` on your Android 8.0+ phone.
-
-See [`android-app/README.md`](android-app/README.md) for local Android Studio instructions.
+See [`android-app/README.md`](android-app/README.md) and [`windows-app/README.md`](windows-app/README.md) for local development and build instructions.
