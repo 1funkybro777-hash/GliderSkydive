@@ -2,6 +2,7 @@ package com.glider.agent
 
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -13,26 +14,29 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Real-time Gemini 4 Live WebSocket client (v1beta BidiGenerateContent).
- * Streams 16kHz PCM mic audio + 1 FPS screen JPEG frames to Gemini,
- * receives 24kHz PCM voice replies + real Android OS action tool calls.
+ * Real-time Gemini Live WebSocket client (v1beta BidiGenerateContent).
+ *
+ * Uses Google's recommended **`models/gemini-live-1`** with native background
+ * reasoning (`thinkingConfig.thinkingLevel = "LOW"`) and `NON_BLOCKING` tools
+ * so Glider thinks, speaks live updates, sees the continuous video stream,
+ * and chains multi-step actions natively WITHOUT stopping after step 1.
+ *
+ * Automatically falls back once to **`models/gemini-4-live`** (fast default mode)
+ * if the primary setup is rejected before `setupComplete`.
  */
 class GeminiLiveClient(
     private val apiKey: String,
-    private val voiceName: String = "Zephyr",
+    private val voiceName: String = "Puck",
     private val teachingMode: Boolean = false,
     private val speedMode: String = "balanced",
     private val customInstructions: String = "",
-    private val safeguardsEnabled: Boolean = true,
     private val listener: Listener,
 ) {
     interface Listener {
-        fun onSocketOpen() {}
-        fun onReady()
+        fun onSocketOpen(usingModel: String) {}
+        fun onReady(usingModel: String)
         fun onAudioChunk(pcm24k: ByteArray)
-        fun onOutputTranscript(text: String) {}
-        fun onInputTranscript(text: String) {}
-        fun onTurnComplete() {}
+        fun onInteractionStatus(status: String) {}
         fun onInterrupted()
         fun onToolCall(id: String, name: String, args: JSONObject)
         fun onError(message: String)
@@ -42,349 +46,330 @@ class GeminiLiveClient(
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var webSocket: WebSocket? = null
     @Volatile
     private var reportedError = false
+    @Volatile
+    private var setupCompleted = false
+    @Volatile
+    private var triedFallback = false
+    @Volatile
+    private var userClosed = false
+    @Volatile
+    private var activeModel = PRIMARY_MODEL
+
+    companion object {
+        private const val TAG = "GliderLive"
+        private const val PRIMARY_MODEL = "models/gemini-live-1"
+        private const val FALLBACK_MODEL = "models/gemini-4-live"
+    }
 
     fun connect() {
+        userClosed = false
+        triedFallback = false
+        connectWithModel(PRIMARY_MODEL, enableThinking = true)
+    }
+
+    private fun connectWithModel(model: String, enableThinking: Boolean) {
+        activeModel = model
+        setupCompleted = false
         reportedError = false
+
         val encodedKey = Uri.encode(apiKey.trim())
         val url =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
 
+        Log.d(TAG, "Connecting to $model (thinking=$enableThinking)")
         val request = Request.Builder().url(url).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                listener.onSocketOpen()
-                ws.send(buildSetupPayload().toString())
+                Log.d(TAG, "Socket open for $model")
+                listener.onSocketOpen(model)
+                val payload = buildSetupPayload(model, enableThinking).toString()
+                ws.send(payload)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                handleServerMessage(text)
+                handleServerMessage(ws, text, enableThinking)
             }
 
-            // Gemini Live API BidiGenerateContent sends JSON server messages as binary frames.
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleServerMessage(bytes.utf8())
+                handleServerMessage(ws, bytes.utf8(), enableThinking)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                if (code != 1000 && !reportedError) {
-                    reportedError = true
-                    val detail = reason.ifBlank { "Connection closed (code $code)" }
-                    listener.onError(detail)
-                }
+                Log.w(TAG, "Closing $model code=$code reason=$reason setupDone=$setupCompleted")
                 ws.close(code, reason)
+                if (!userClosed && !setupCompleted && !triedFallback && code != 1000) {
+                    triedFallback = true
+                    Log.w(TAG, "Falling back to $FALLBACK_MODEL (fast mode)")
+                    connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                    return
+                }
+                if (code != 1000 && !reportedError && !userClosed) {
+                    reportedError = true
+                    listener.onError(reason.ifBlank { "Closed (code $code)" })
+                }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                if (!reportedError) {
+                val httpInfo = response?.let { "HTTP ${it.code}: ${it.message}" }
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: httpInfo ?: "Connection failed"
+                Log.e(TAG, "Failure on $model: $msg", t)
+
+                if (!userClosed && !setupCompleted && !triedFallback) {
+                    triedFallback = true
+                    Log.w(TAG, "Retrying with fallback $FALLBACK_MODEL")
+                    connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                    return
+                }
+                if (!reportedError && !userClosed) {
                     reportedError = true
-                    val httpInfo = response?.let { "HTTP ${it.code}: ${it.message}" }
-                    val msg = t.message?.takeIf { it.isNotBlank() } ?: httpInfo ?: "Gemini Live connection failed"
                     listener.onError(msg)
                 }
                 listener.onClosed()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (code != 1000 && !reportedError) {
+                if (ws !== webSocket) return // ignore superseded socket after fallback
+                if (!userClosed && !setupCompleted && !triedFallback && code != 1000) {
+                    return // fallback already triggered in onClosing
+                }
+                if (code != 1000 && !reportedError && !userClosed) {
                     reportedError = true
-                    val detail = reason.ifBlank { "Connection closed (code $code)" }
-                    listener.onError(detail)
+                    listener.onError(reason.ifBlank { "Closed (code $code)" })
                 }
                 listener.onClosed()
             }
         })
     }
 
-    private fun buildSetupPayload(): JSONObject {
-        val pointItemSchema = JSONObject()
+    private fun buildSetupPayload(model: String, enableThinking: Boolean): JSONObject {
+        val pointItem = JSONObject()
             .put("type", "OBJECT")
             .put(
                 "properties",
                 JSONObject()
-                    .put("x", prop("NUMBER", "Normalized X coordinate (0-1000)."))
-                    .put("y", prop("NUMBER", "Normalized Y coordinate (0-1000)."))
+                    .put("x", prop("NUMBER", "X 0-1000"))
+                    .put("y", prop("NUMBER", "Y 0-1000"))
             )
             .put("required", JSONArray().put("x").put("y"))
 
+        // Compact, high-signal 13-tool set (fewer tokens = faster thinking & higher accuracy)
         val toolDecls = JSONArray()
-            // Touch & gestures
             .put(
-                fnDeclTyped(
+                fn(
                     "tap",
-                    "Tap screen at normalized 0-1000 coordinates.",
+                    "Tap screen at 0-1000 coordinates. Returns updated screen elements.",
                     mapOf(
-                        "x" to prop("NUMBER", "X coordinate 0-1000."),
-                        "y" to prop("NUMBER", "Y coordinate 0-1000."),
-                        "label" to prop("STRING", "Short action label.")
+                        "x" to prop("NUMBER", "X 0-1000"),
+                        "y" to prop("NUMBER", "Y 0-1000"),
+                        "label" to prop("STRING", "Short label")
                     ),
-                    listOf("x", "y")
+                    listOf("x", "y"),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "double_tap",
-                    "Double-tap at normalized 0-1000 coordinates (e.g. like a post or zoom).",
-                    mapOf(
-                        "x" to prop("NUMBER", "X coordinate 0-1000."),
-                        "y" to prop("NUMBER", "Y coordinate 0-1000."),
-                        "label" to prop("STRING", "Short label.")
-                    ),
-                    listOf("x", "y")
+                fn(
+                    "tap_text",
+                    "Click a visible button/item across all windows by text or content description. Returns updated screen.",
+                    mapOf("query" to prop("STRING", "Visible label")),
+                    listOf("query"),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "long_press",
-                    "Long-press at normalized 0-1000 coordinates (context menu, drag icons, select).",
-                    mapOf(
-                        "x" to prop("NUMBER", "X coordinate 0-1000."),
-                        "y" to prop("NUMBER", "Y coordinate 0-1000."),
-                        "durationMs" to prop("NUMBER", "Hold duration in ms (400-3000, default 700)."),
-                        "label" to prop("STRING", "Short label.")
-                    ),
-                    listOf("x", "y")
-                )
-            )
-            .put(
-                fnDeclTyped(
-                    "swipe_drag",
-                    "Swipe or drag from (x1,y1) to (x2,y2) in 0-1000 coordinates.",
-                    mapOf(
-                        "x1" to prop("NUMBER", "Start X 0-1000."),
-                        "y1" to prop("NUMBER", "Start Y 0-1000."),
-                        "x2" to prop("NUMBER", "End X 0-1000."),
-                        "y2" to prop("NUMBER", "End Y 0-1000."),
-                        "durationMs" to prop("NUMBER", "Duration in ms (default 520)."),
-                        "label" to prop("STRING", "Short label.")
-                    ),
-                    listOf("x1", "y1", "x2", "y2")
-                )
-            )
-            .put(
-                fnDeclTyped(
-                    "scroll",
-                    "Scroll the screen in a direction: down, up, left, or right.",
-                    mapOf("direction" to prop("STRING", "One of: down, up, left, right.")),
-                    listOf("direction")
-                )
-            )
-            .put(
-                fnDeclTyped(
-                    "draw_touch_path",
-                    "Draw a smooth Bezier freehand stroke inside drawing/paint/story apps along 0-1000 coordinate points. For geometric shapes like circles, ovals, hearts, stars, smiley faces, suns, or flowers, ALWAYS use draw_touch_shape instead.",
-                    mapOf(
-                        "points" to JSONObject()
-                            .put("type", "ARRAY")
-                            .put("description", "Ordered list of points (0-1000 coords) to draw through.")
-                            .put("items", pointItemSchema),
-                        "durationMs" to prop("NUMBER", "Stroke duration in ms (default 950)."),
-                        "label" to prop("STRING", "Short description.")
-                    ),
-                    listOf("points")
-                )
-            )
-            .put(
-                fnDeclTyped(
-                    "draw_touch_shape",
-                    "Draw a mathematically PERFECT smooth geometric or expressive shape with real finger strokes inside Paint, Sketch, Whiteboard, Instagram Story, or WhatsApp Doodle apps.",
-                    mapOf(
-                        "shape" to prop(
-                            "STRING",
-                            "One of: circle, oval, square, rect, triangle, diamond, pentagon, hexagon, star, heart, spiral, wave, zigzag, checkmark, cross, plus, smiley, sun, flower, arrow, line."
-                        ),
-                        "x" to prop("NUMBER", "Center X coordinate (0-1000, default 500)."),
-                        "y" to prop("NUMBER", "Center Y coordinate (0-1000, default 500)."),
-                        "radius" to prop("NUMBER", "Uniform radius in 0-1000 units (default 180)."),
-                        "radiusX" to prop("NUMBER", "Optional horizontal radius (0-1000) for oval/rect."),
-                        "radiusY" to prop("NUMBER", "Optional vertical radius (0-1000) for oval/rect."),
-                        "durationMs" to prop("NUMBER", "Total drawing duration in ms (default 1400)."),
-                        "label" to prop("STRING", "Short description.")
-                    ),
-                    listOf("shape")
-                )
-            )
-            // Text & clipboard
-            .put(
-                fnDeclTyped(
+                fn(
                     "type_text",
-                    "Type text into the focused (or first visible) editable Android text field.",
+                    "Compound input: optionally clicks targetQuery field first, types text (with paste fallback), and optionally submits Enter/Search.",
                     mapOf(
-                        "text" to prop("STRING", "Text to enter."),
-                        "submit" to prop("BOOLEAN", "If true, press IME Enter/Search/Send after typing.")
+                        "text" to prop("STRING", "Text to enter"),
+                        "targetQuery" to prop("STRING", "Optional field label to click first"),
+                        "submit" to prop("BOOLEAN", "If true, press Search/Enter after typing")
                     ),
-                    listOf("text")
-                )
-            )
-            .put(fnDeclTyped("clear_text", "Clear text in the focused editable field.", emptyMap(), emptyList()))
-            .put(
-                fnDeclTyped(
-                    "set_clipboard",
-                    "Copy text to the Android clipboard.",
-                    mapOf("text" to prop("STRING", "Text to copy.")),
-                    listOf("text")
-                )
-            )
-            // Smart UI tree & click-by-label
-            .put(
-                fnDeclTyped(
-                    "get_screen_elements",
-                    "Inspect the active screen's accessibility UI tree and return visible buttons, inputs, labels, and exact 0-1000 coordinates. Use this for accurate multi-step tasks.",
-                    emptyMap(),
-                    emptyList()
+                    listOf("text"),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "click_text",
-                    "Click a visible button or UI element directly by its text or content description.",
-                    mapOf("query" to prop("STRING", "Visible label or description to click.")),
-                    listOf("query")
+                fn(
+                    "scroll",
+                    "Scroll screen: down, up, left, or right. Returns updated screen.",
+                    mapOf("direction" to prop("STRING", "down, up, left, or right")),
+                    listOf("direction"),
+                    enableThinking
                 )
             )
-            // Overlay drawing (draws over ANY app without blocking touch)
             .put(
-                fnDeclTyped(
-                    "draw_shape",
-                    "Draw a crisp visual annotation/shape over ANY Android app without blocking touches. Use circle/oval/rect/arrow to highlight UI elements in Teaching Mode or show exact shapes.",
+                fn(
+                    "swipe_drag",
+                    "Drag or swipe from (x1,y1) to (x2,y2) in 0-1000 coords.",
                     mapOf(
-                        "shape" to prop("STRING", "One of: circle, oval, rect, arrow, text, path, triangle, star, heart, smiley, sun, flower, spiral, wave, checkmark, cross."),
-                        "x" to prop("NUMBER", "Center/start X (0-1000)."),
-                        "y" to prop("NUMBER", "Center/start Y (0-1000)."),
-                        "radius" to prop("NUMBER", "Radius in 0-1000 units (default 75)."),
-                        "radiusX" to prop("NUMBER", "Horizontal radius for oval/shape."),
-                        "radiusY" to prop("NUMBER", "Vertical radius for oval/shape."),
-                        "x1" to prop("NUMBER", "Left/start X (0-1000) for rect/arrow."),
-                        "y1" to prop("NUMBER", "Top/start Y (0-1000) for rect/arrow."),
-                        "x2" to prop("NUMBER", "Right/end X (0-1000) for rect/arrow."),
-                        "y2" to prop("NUMBER", "Bottom/end Y (0-1000) for rect/arrow."),
-                        "points" to JSONObject()
-                            .put("type", "ARRAY")
-                            .put("description", "List of {x,y} points (0-1000) for shape='path'.")
-                            .put("items", pointItemSchema),
-                        "color" to prop("STRING", "Color name (red, blue, green, yellow, orange, purple, cyan, white) or #RRGGBB."),
-                        "strokeWidth" to prop("NUMBER", "Line width in px (default 10)."),
-                        "label" to prop("STRING", "Optional text badge or callout text.")
+                        "x1" to prop("NUMBER", "Start X 0-1000"),
+                        "y1" to prop("NUMBER", "Start Y 0-1000"),
+                        "x2" to prop("NUMBER", "End X 0-1000"),
+                        "y2" to prop("NUMBER", "End Y 0-1000"),
+                        "durationMs" to prop("NUMBER", "Duration ms (optional)")
                     ),
-                    listOf("shape")
+                    listOf("x1", "y1", "x2", "y2"),
+                    enableThinking
                 )
             )
-            .put(fnDeclTyped("clear_drawings", "Clear all drawn overlay shapes and annotations from the screen.", emptyMap(), emptyList()))
-            // System navigation
-            .put(fnDeclTyped("press_home", "Go to the Android home screen.", emptyMap(), emptyList()))
-            .put(fnDeclTyped("press_back", "Press the Android back button.", emptyMap(), emptyList()))
-            .put(fnDeclTyped("open_recents", "Open the recent apps switcher.", emptyMap(), emptyList()))
-            .put(fnDeclTyped("open_notifications", "Pull down the Android notification shade.", emptyMap(), emptyList()))
-            .put(fnDeclTyped("open_quick_settings", "Open Android Quick Settings panel.", emptyMap(), emptyList()))
-            // App & web control
             .put(
-                fnDeclTyped(
+                fn(
+                    "gesture",
+                    "Double-tap or long-press at (x,y) in 0-1000 coords.",
+                    mapOf(
+                        "type" to prop("STRING", "double_tap or long_press"),
+                        "x" to prop("NUMBER", "X 0-1000"),
+                        "y" to prop("NUMBER", "Y 0-1000"),
+                        "durationMs" to prop("NUMBER", "Hold ms for long_press (default 700)")
+                    ),
+                    listOf("type", "x", "y"),
+                    enableThinking
+                )
+            )
+            .put(
+                fn(
                     "open_app",
-                    "Launch an installed Android app by name or package (e.g. youtube, camera, instagram, whatsapp, chrome, settings, play store).",
-                    mapOf("appName" to prop("STRING", "Friendly app name or package name.")),
-                    listOf("appName")
+                    "Launch any installed Android app by name or package. Automatically waits and returns updated screen elements.",
+                    mapOf("appName" to prop("STRING", "App name e.g. youtube, camera, whatsapp, instagram, chrome, settings")),
+                    listOf("appName"),
+                    enableThinking
                 )
             )
-            .put(fnDeclTyped("list_apps", "List installed launcher apps and their package names.", emptyMap(), emptyList()))
             .put(
-                fnDeclTyped(
+                fn(
                     "open_url",
-                    "Open a website URL or deep link directly in Chrome or its matching app.",
-                    mapOf("url" to prop("STRING", "URL to open, e.g. https://youtube.com.")),
-                    listOf("url")
+                    "Open a URL/deep link directly (FASTEST for YouTube search: https://www.youtube.com/results?search_query=funny+video). Returns updated screen elements.",
+                    mapOf("url" to prop("STRING", "Full URL")),
+                    listOf("url"),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "open_app_info",
-                    "Open Android App Info settings for an app (clear cache, storage, permissions, force stop).",
-                    mapOf("appName" to prop("STRING", "Friendly app name or package name.")),
-                    listOf("appName")
+                fn(
+                    "read_screen",
+                    "Read all visible interactive UI elements across active app and dialogs with exact 0-1000 @(x,y) coordinates.",
+                    emptyMap(),
+                    emptyList(),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "uninstall_app",
-                    "Open the official Android uninstall confirmation dialog for an app. Ask the user for verbal confirmation before tapping the final Uninstall/OK button.",
-                    mapOf("appName" to prop("STRING", "App name or package name to uninstall.")),
-                    listOf("appName")
+                fn(
+                    "navigate",
+                    "System/app action: home, back, recents, notifications, quick_settings, list_apps, app_info, or uninstall.",
+                    mapOf(
+                        "action" to prop("STRING", "One of: home, back, recents, notifications, quick_settings, list_apps, app_info, uninstall"),
+                        "appName" to prop("STRING", "Required for app_info or uninstall")
+                    ),
+                    listOf("action"),
+                    enableThinking
                 )
             )
             .put(
-                fnDeclTyped(
-                    "wait",
-                    "Pause briefly so an app, dialog, or upload can finish loading before the next action.",
-                    mapOf("ms" to prop("NUMBER", "Wait time in milliseconds (200-5000).")),
-                    listOf("ms")
+                fn(
+                    "draw_shape",
+                    "Draw non-touch-blocking visual annotation over ANY app (circle, oval, rect, arrow, text, heart, star, smiley, sun, flower, house, tree, car, cat).",
+                    mapOf(
+                        "shape" to prop("STRING", "Shape name"),
+                        "x" to prop("NUMBER", "Center X 0-1000"),
+                        "y" to prop("NUMBER", "Center Y 0-1000"),
+                        "radius" to prop("NUMBER", "Radius 0-1000 (default 80)"),
+                        "x1" to prop("NUMBER", "Start X for rect/arrow"),
+                        "y1" to prop("NUMBER", "Start Y for rect/arrow"),
+                        "x2" to prop("NUMBER", "End X for rect/arrow"),
+                        "y2" to prop("NUMBER", "End Y for rect/arrow"),
+                        "color" to prop("STRING", "Color name or #RRGGBB"),
+                        "label" to prop("STRING", "Optional text badge")
+                    ),
+                    listOf("shape"),
+                    enableThinking
+                )
+            )
+            .put(
+                fn(
+                    "draw_touch",
+                    "Real smooth finger drawing inside Paint/Sketch/Story/Doodle apps. Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch, or custom points array.",
+                    mapOf(
+                        "shape" to prop("STRING", "Shape template or ANY custom drawing description (e.g. 'sports bike', 'robot', 'castle', 'elephant')"),
+                        "x" to prop("NUMBER", "Center X 0-1000 (default 500)"),
+                        "y" to prop("NUMBER", "Center Y 0-1000 (default 500)"),
+                        "radius" to prop("NUMBER", "Radius 0-1000 (default 240)"),
+                        "points" to JSONObject().put("type", "ARRAY").put("items", pointItem).put("description", "Optional raw freehand points")
+                    ),
+                    emptyList(),
+                    enableThinking
+                )
+            )
+            .put(
+                fn(
+                    "clear_drawings",
+                    "Clear all drawn overlay shapes from screen.",
+                    emptyMap(),
+                    emptyList(),
+                    enableThinking
                 )
             )
 
         val teachingBlock = if (teachingMode) {
-            " TEACHING MODE IS ON: Do NOT tap, swipe, scroll, type, or click buttons automatically for the user. " +
-                "Instead, read the screen with get_screen_elements, then use draw_shape (circle, arrow, rect, text) to highlight the exact button " +
-                "and guide the user step by step with short clear spoken + on-screen instructions."
+            " TEACHING MODE ON: Never tap or act automatically; only read_screen + draw_shape to circle buttons and guide the user."
         } else {
-            " ACTION MODE: Execute multi-step tasks autonomously using wait + get_screen_elements + click_text/tap until complete."
+            " FULL AUTONOMOUS MODE (Skydive-style):\n" +
+                "- NEVER stop after just opening an app! Keep calling tools until the ENTIRE user request is visibly finished!\n" +
+                "- Example: 'YouTube kholkar funny video lagao' -> Step 1: call open_url('https://www.youtube.com/results?search_query=funny+video') (FASTEST, 1 step!). Step 2: read the returned 'screen' list, pick the first real video result, and call tap(x, y) to play it! Speak briefly while acting.\n" +
+                "- Example: 'Play a song' -> open_url YouTube search -> tap first video.\n" +
+                "- Example: 'Message Rahul hi on WhatsApp' -> open_app('whatsapp') -> type_text/tap_text -> send.\n" +
+                "- Every action tool already returns the updated 'screen' UI tree! Use those exact @(x,y) coordinates immediately instead of guessing.\n" +
+                "- If tap_text says not_found, immediately tap the exact @(x,y) from 'screen' or scroll('down')."
         }
 
         val speedBlock = when (speedMode.lowercase()) {
-            "fast" -> " Speed preset: FAST — chain actions briskly with minimal waiting (300-600ms after app opens)."
-            "deliberate" -> " Speed preset: DELIBERATE — pause clearly (1000-1400ms) between steps so the user can follow along."
-            else -> " Speed preset: BALANCED — steady pace (600-900ms settle after navigation)."
-        }
-
-        val safetyBlock = if (safeguardsEnabled) {
-            " SAFETY: 2-tier safeguards are ON. Before irreversible actions (uninstalling/deleting apps, sending messages/emails, posting publicly, or payments), briefly ask for confirmation."
-        } else {
-            " SAFETY: Still refuse self-uninstall and warn briefly before payments or permanent deletion."
+            "fast" -> " Pace: FAST."
+            "deliberate" -> " Pace: DELIBERATE."
+            else -> " Pace: BALANCED."
         }
 
         val customBlock = customInstructions.trim().takeIf { it.isNotEmpty() }?.let {
-            " USER CUSTOM INSTRUCTIONS: $it"
+            " User custom instructions: $it"
         } ?: ""
 
         val systemText =
-            "You are Glider, a powerful Skydive-style background Android AI agent with sharp live screen vision, voice + typed text collaboration, and full OS control. " +
-                "Reply naturally in the user's language (Hindi or English) and keep replies concise (2-10 words while acting). " +
-                "DRAWING ACCURACY: For any geometric or curved shape inside Paint/Sketch/Story/Doodle apps (circle, oval, heart, star, smiley, sun, flower, spiral, wave, triangle, square, checkmark, cross, arrow), " +
-                "ALWAYS call draw_touch_shape instead of trying to manually list polygon coordinates in draw_touch_path! " +
-                "For on-screen overlays over any app, use draw_shape. " +
-                "ACCURACY: Before tapping small buttons or completing multi-step flows (like YouTube video upload, Settings, WhatsApp), " +
-                "call get_screen_elements to read exact 0-1000 UI coordinates, then use click_text or tap directly on the center. " +
-                "Note: Users can switch mid-session between voice and typed text commands." +
-                teachingBlock + speedBlock + safetyBlock + customBlock
+            "You are Glider, a fast autonomous Android AI agent with continuous live screen vision and full OS control. " +
+                "Respond naturally in the user's language (Hindi or English), keeping spoken phrases short (2-7 words) while acting continuously. " +
+                "For ANY drawing in Paint/Sketch/Story apps (circles, hearts, houses, cars, cats, scenery, robots, bikes, etc.), call draw_touch with the name/description — NEVER manually guess polygon points." +
+                teachingBlock + speedBlock + customBlock
+
+        val genConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voiceName)
+                    )
+                )
+            )
+        if (enableThinking) {
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+        }
 
         return JSONObject().put(
             "setup",
             JSONObject()
-                .put("model", "models/gemini-4-live")
-                .put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("responseModalities", JSONArray().put("AUDIO"))
-                        .put(
-                            "speechConfig",
-                            JSONObject().put(
-                                "voiceConfig",
-                                JSONObject().put(
-                                    "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", voiceName)
-                                )
-                            )
-                        )
-                )
-                .put("inputAudioTranscription", JSONObject())
-                .put("outputAudioTranscription", JSONObject())
+                .put("model", model)
+                .put("generationConfig", genConfig)
                 .put(
                     "systemInstruction",
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemText))
-                    )
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
                 )
                 .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDecls)))
         )
@@ -393,30 +378,29 @@ class GeminiLiveClient(
     private fun prop(type: String, description: String): JSONObject =
         JSONObject().put("type", type).put("description", description)
 
-    private fun fnDeclTyped(
+    private fun fn(
         name: String,
         description: String,
         props: Map<String, JSONObject>,
         requiredList: List<String>,
+        nonBlocking: Boolean,
     ): JSONObject {
         val properties = JSONObject()
-        for ((k, v) in props) {
-            properties.put(k, v)
-        }
-        val required = JSONArray()
-        for (r in requiredList) {
-            required.put(r)
-        }
-        val params = JSONObject()
-            .put("type", "OBJECT")
-            .put("properties", properties)
+        props.forEach { (k, v) -> properties.put(k, v) }
+        val params = JSONObject().put("type", "OBJECT").put("properties", properties)
         if (requiredList.isNotEmpty()) {
-            params.put("required", required)
+            val req = JSONArray()
+            requiredList.forEach { req.put(it) }
+            params.put("required", req)
         }
-        return JSONObject()
+        val decl = JSONObject()
             .put("name", name)
             .put("description", description)
             .put("parameters", params)
+        if (nonBlocking) {
+            decl.put("behavior", "NON_BLOCKING")
+        }
+        return decl
     }
 
     fun sendPcmAudio16k(pcmBytes: ByteArray) {
@@ -450,13 +434,11 @@ class GeminiLiveClient(
     fun sendTextMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        val payload = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put("text", clean)
-        )
+        val payload = JSONObject().put("realtimeInput", JSONObject().put("text", clean))
         webSocket?.send(payload.toString())
     }
 
+    // NOTE: Do NOT pass `scheduling` here — it causes an API error when thinkingLevel is LOW/MEDIUM/HIGH.
     fun sendToolResponse(callId: String, name: String, resultJson: JSONObject) {
         val payload = JSONObject().put(
             "toolResponse",
@@ -473,7 +455,8 @@ class GeminiLiveClient(
         webSocket?.send(payload.toString())
     }
 
-    private fun handleServerMessage(raw: String) {
+    private fun handleServerMessage(ws: WebSocket, raw: String, enableThinking: Boolean) {
+        if (ws !== webSocket) return
         val json = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -481,15 +464,24 @@ class GeminiLiveClient(
         }
 
         json.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message", "Gemini Live error")
+            Log.e(TAG, "Server error on $activeModel: $msg")
+            if (!userClosed && !setupCompleted && !triedFallback) {
+                triedFallback = true
+                connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                return
+            }
             if (!reportedError) {
                 reportedError = true
-                listener.onError(err.optString("message", "Gemini Live error"))
+                listener.onError(msg)
             }
             return
         }
 
         if (json.has("setupComplete")) {
-            listener.onReady()
+            setupCompleted = true
+            Log.d(TAG, "Setup complete on $activeModel (thinking=$enableThinking)")
+            listener.onReady(activeModel)
             return
         }
 
@@ -497,11 +489,8 @@ class GeminiLiveClient(
             if (content.optBoolean("interrupted", false)) {
                 listener.onInterrupted()
             }
-            content.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
-                listener.onInputTranscript(it)
-            }
-            content.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
-                listener.onOutputTranscript(it)
+            content.optString("interactionStatus", "").takeIf { it.isNotEmpty() }?.let { st ->
+                listener.onInteractionStatus(st)
             }
             val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
@@ -513,24 +502,22 @@ class GeminiLiveClient(
                     }
                 }
             }
-            if (content.optBoolean("turnComplete", false)) {
-                listener.onTurnComplete()
-            }
         }
 
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             for (i in 0 until calls.length()) {
                 val c = calls.optJSONObject(i) ?: continue
-                listener.onToolCall(
-                    id = c.optString("id"),
-                    name = c.optString("name"),
-                    args = c.optJSONObject("args") ?: JSONObject()
-                )
+                val id = c.optString("id")
+                val name = c.optString("name")
+                val args = c.optJSONObject("args") ?: JSONObject()
+                Log.d(TAG, "ToolCall: $name args=$args")
+                listener.onToolCall(id, name, args)
             }
         }
     }
 
     fun close() {
+        userClosed = true
         webSocket?.close(1000, "User stopped session")
         webSocket = null
     }

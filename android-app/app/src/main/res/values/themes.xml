@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Glider" parent="Theme.Material3.Light.NoActionBar">
-        <item name="android:windowBackground">#F7F7FC</item>
-        <item name="android:statusBarColor">#F7F7FC</item>
-        <item name="android:navigationBarColor">#F7F7FC</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="colorPrimary">#5242D6</item>
+        <item name="android:windowBackground">#F1F5FB</item>
+        <item name="android:statusBarColor">#071B38</item>
+        <item name="android:navigationBarColor">#F1F5FB</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="colorPrimary">#0066FF</item>
     </style>
 </resources>
