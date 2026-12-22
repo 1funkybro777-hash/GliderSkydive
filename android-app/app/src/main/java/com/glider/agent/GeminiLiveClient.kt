@@ -108,6 +108,33 @@ class GeminiLiveClient(
             .put("required", JSONArray().put("x").put("y"))
 
         val toolDecls = JSONArray()
+            // Autonomous multi-step thinking brain & complex AI drawing
+            .put(
+                fnDeclTyped(
+                    "run_autonomous_task",
+                    "USE THIS FIRST for ANY multi-step goal (e.g. 'open YouTube and play a funny video', 'search Google for X', 'send a message on WhatsApp', 'turn off Wi-Fi in Settings', 'upload a video', 'uninstall an app'). Runs a visual think-see-act planning loop automatically until the ENTIRE goal is finished without needing further user prompts.",
+                    mapOf(
+                        "goal" to prop("STRING", "Complete end-to-end goal in clear English or Hindi."),
+                        "maxSteps" to prop("NUMBER", "Maximum autonomous steps (default 14, max 20).")
+                    ),
+                    listOf("goal")
+                )
+            )
+            .put(
+                fnDeclTyped(
+                    "draw_complex",
+                    "Draw ANY complex object or scene (house, tree, car, cat, fish, stickman, rocket, mountain scenery, butterfly, umbrella, cloud, moon, OR any custom request like 'sports bike', 'robot', 'India flag', 'elephant', 'castle') using built-in precision templates + AI vector sketch generation.",
+                    mapOf(
+                        "description" to prop("STRING", "What to draw (e.g. 'house', 'cat', 'sports car', 'robot', 'scenery with mountain and sun')."),
+                        "x" to prop("NUMBER", "Center X (0-1000, default 500)."),
+                        "y" to prop("NUMBER", "Center Y (0-1000, default 500)."),
+                        "radius" to prop("NUMBER", "Half-size radius in 0-1000 units (default 280)."),
+                        "overlayOnly" to prop("BOOLEAN", "If true, draw on the floating overlay instead of touching the app canvas."),
+                        "color" to prop("STRING", "Overlay color if overlayOnly=true.")
+                    ),
+                    listOf("description")
+                )
+            )
             // Touch & gestures
             .put(
                 fnDeclTyped(
@@ -320,19 +347,19 @@ class GeminiLiveClient(
             )
 
         val teachingBlock = if (teachingMode) {
-            " TEACHING MODE IS ON: Do NOT tap, swipe, scroll, type, or click buttons automatically for the user. " +
+            " TEACHING MODE IS ON: Do NOT tap, swipe, scroll, type, or run autonomous actions for the user. " +
                 "Instead, read the screen with get_screen_elements, then use draw_shape (circle, arrow, rect, text) to highlight the exact button " +
                 "and guide the user step by step."
         } else {
-            " FULL CONTROL MODE: Execute every user request immediately and autonomously without pausing for extra confirmation. " +
-                "After opening an app, pressing back/home, or tapping a dialog button, call wait + get_screen_elements if needed and keep chaining actions until the full task is done. " +
-                "If click_text returns not_found, inspect get_screen_elements and tap the exact @(x,y) coordinates or scroll to find it."
+            " AUTONOMOUS THINKING MODE: Whenever the user asks for ANY multi-step goal (e.g. 'open YouTube and play a funny video', 'play a song', 'search for X and open it', 'message someone', 'change a setting', 'upload a video', 'delete an app'), " +
+                "DO NOT just call open_app and stop! ALWAYS call run_autonomous_task with the COMPLETE end-to-end goal so Glider thinks, sees, searches, clicks, and finishes EVERYTHING automatically without the user repeating themselves! " +
+                "Use quick direct tools (press_home, press_back, scroll, tap, draw_touch_shape, draw_complex) only for instant single-step commands."
         }
 
         val speedBlock = when (speedMode.lowercase()) {
-            "fast" -> " Speed preset: FAST — chain actions briskly with minimal waiting (250-500ms after app opens)."
-            "deliberate" -> " Speed preset: DELIBERATE — pause clearly (900-1300ms) between steps."
-            else -> " Speed preset: BALANCED — steady pace (500-850ms settle after navigation)."
+            "fast" -> " Speed preset: FAST."
+            "deliberate" -> " Speed preset: DELIBERATE."
+            else -> " Speed preset: BALANCED."
         }
 
         val customBlock = customInstructions.trim().takeIf { it.isNotEmpty() }?.let {
@@ -340,13 +367,11 @@ class GeminiLiveClient(
         } ?: ""
 
         val systemText =
-            "You are Glider, a powerful background Android AI agent with live screen vision and full OS control. " +
-                "Reply naturally in the user's language (Hindi or English) and keep spoken replies very concise (2-6 words while acting). " +
-                "DRAWING ACCURACY: For any geometric or curved shape inside Paint/Sketch/Story/Doodle apps (circle, oval, heart, star, smiley, sun, flower, spiral, wave, triangle, square, checkmark, cross, arrow), " +
-                "ALWAYS call draw_touch_shape instead of manually listing points in draw_touch_path. " +
-                "For on-screen visual highlights over any app, use draw_shape. " +
-                "ACCURACY: Before tapping small buttons or doing multi-step flows (YouTube upload, Settings, WhatsApp, Uninstall dialogs), " +
-                "call get_screen_elements to read exact 0-1000 UI coordinates across all windows, then use click_text or tap directly on the center. " +
+            "You are Glider, an intelligent autonomous Android AI agent with live screen vision, multi-step thinking, and full OS control. " +
+                "Reply naturally in the user's language (Hindi or English) and keep spoken replies very concise (2-6 words). " +
+                "DRAWING: For simple geometric shapes (circle, oval, square, triangle, star, heart, spiral, smiley, sun, flower), call draw_touch_shape. " +
+                "For complex drawings or scenes (house, tree, car, cat, fish, rocket, scenery, butterfly, robot, bike, flag, elephant, anything custom), ALWAYS call draw_complex! " +
+                "For non-blocking visual highlights over any app, use draw_shape. " +
                 teachingBlock + speedBlock + customBlock
 
         return JSONObject().put(

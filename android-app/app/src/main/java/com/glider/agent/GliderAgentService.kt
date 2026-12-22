@@ -77,6 +77,7 @@ class GliderAgentService : Service() {
 
     private var overlay: GliderOverlayManager? = null
     private var geminiClient: GeminiLiveClient? = null
+    private var plannerClient: GeminiPlannerClient? = null
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -88,6 +89,8 @@ class GliderAgentService : Service() {
     private var micThread: Thread? = null
     private var actionExecutor: ExecutorService? = null
 
+    @Volatile
+    private var latestFrameJpeg: ByteArray? = null
     private var screenW = 1080
     private var screenH = 2400
     private var lastFrameMs = 0L
@@ -185,6 +188,8 @@ class GliderAgentService : Service() {
             stopSelf()
             return
         }
+
+        plannerClient = GeminiPlannerClient(apiKey)
 
         geminiClient = GeminiLiveClient(
             apiKey = apiKey,
@@ -310,6 +315,22 @@ class GliderAgentService : Service() {
 
         try {
             when (name) {
+                "run_autonomous_task" -> {
+                    val goal = args.optString("goal", "").trim()
+                    val maxSteps = args.optInt("maxSteps", 14).coerceIn(1, 20)
+                    if (goal.isEmpty()) {
+                        response.put("error", "empty_goal")
+                    } else {
+                        val summary = runAutonomousLoop(acc, goal, maxSteps)
+                        geminiClient?.sendToolResponse(callId, name, summary)
+                        return
+                    }
+                }
+                "draw_complex" -> {
+                    val drawResp = handleDrawComplex(acc, args)
+                    geminiClient?.sendToolResponse(callId, name, drawResp)
+                    return
+                }
                 "tap" -> {
                     val px = normToPxX(args.optDouble("x", 500.0))
                     val py = normToPxY(args.optDouble("y", 500.0))
@@ -479,6 +500,184 @@ class GliderAgentService : Service() {
         geminiClient?.sendToolResponse(callId, name, response)
     }
 
+    /**
+     * Autonomous ReAct loop powered by [GeminiPlannerClient]:
+     * sees live 720p RAM screenshot + multi-window UI elements, thinks of the next best action,
+     * executes it, and repeats automatically until the entire goal is finished.
+     */
+    private fun runAutonomousLoop(acc: GliderAccessibilityService, goal: String, maxSteps: Int): JSONObject {
+        val planner = plannerClient ?: return JSONObject().put("error", "planner_unavailable")
+        val history = mutableListOf<String>()
+        var completed = false
+        var lastStatus = "Starting..."
+
+        overlay?.showBubble("Thinking...")
+
+        for (stepIdx in 1..maxSteps) {
+            if (!isRunning || Thread.currentThread().isInterrupted) {
+                lastStatus = "Stopped"
+                break
+            }
+
+            val uiTree = acc.getScreenTree(screenW, screenH, maxNodes = 85)
+            val jpeg = latestFrameJpeg
+            val step = planner.planNextAction(goal, jpeg, uiTree, history, customInstructions)
+                ?: run {
+                    history.add("step $stepIdx: planner returned no action")
+                    break
+                }
+
+            lastStatus = step.status.ifBlank { "Step $stepIdx" }
+            overlay?.showBubble(lastStatus.take(28))
+
+            if (step.done) {
+                completed = true
+                history.add("DONE: ${step.thought.take(60)}")
+                break
+            }
+
+            val resultDesc = executePlannedStep(acc, step.action, step.args, lastStatus)
+            history.add("${step.action}(${step.args.toString().take(90)}) -> $resultDesc")
+
+            // Give apps/pages a brief moment to settle so the next screenshot & UI tree are fresh
+            val settleMs = when (step.action) {
+                "open_app", "open_url", "uninstall_app" -> maxOf(1000L, postNavWaitMs() + 500L)
+                "wait" -> 0L
+                else -> postNavWaitMs()
+            }
+            if (settleMs > 0L) {
+                try { Thread.sleep(settleMs) } catch (_: InterruptedException) { break }
+            }
+        }
+
+        val histArr = JSONArray()
+        history.takeLast(10).forEach { histArr.put(it) }
+        return JSONObject()
+            .put("status", if (completed) "completed" else "finished_max_steps")
+            .put("goal", goal)
+            .put("stepsTaken", history.size)
+            .put("lastStatus", lastStatus)
+            .put("history", histArr)
+    }
+
+    private fun executePlannedStep(
+        acc: GliderAccessibilityService,
+        action: String,
+        args: JSONObject,
+        label: String,
+    ): String {
+        return try {
+            when (action) {
+                "open_app" -> if (acc.openApp(args.optString("appName", ""))) "opened" else "app_not_found"
+                "open_url" -> if (acc.openUrl(args.optString("url", ""))) "opened" else "invalid_url"
+                "click_text" -> acc.clickByText(args.optString("query", ""))
+                "tap" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    overlay?.moveCursor(px.toInt(), py.toInt(), label)
+                    if (acc.tap(px, py)) "ok" else "gesture_failed"
+                }
+                "double_tap" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    overlay?.moveCursor(px.toInt(), py.toInt(), label)
+                    if (acc.doubleTap(px, py)) "ok" else "gesture_failed"
+                }
+                "long_press" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    overlay?.moveCursor(px.toInt(), py.toInt(), label)
+                    if (acc.longPress(px, py, args.optLong("durationMs", 700L))) "ok" else "gesture_failed"
+                }
+                "type_text" -> {
+                    val txt = args.optString("text", "")
+                    val submit = args.optBoolean("submit", false)
+                    if (acc.typeText(txt, submit)) "ok" else "no_editable_field"
+                }
+                "clear_text" -> if (acc.clearText()) "ok" else "no_editable_field"
+                "scroll" -> if (acc.scroll(args.optString("direction", "down"), screenW, screenH)) "ok" else "gesture_failed"
+                "swipe_drag" -> {
+                    val x1 = normToPxX(args.optDouble("x1", 500.0))
+                    val y1 = normToPxY(args.optDouble("y1", 700.0))
+                    val x2 = normToPxX(args.optDouble("x2", 500.0))
+                    val y2 = normToPxY(args.optDouble("y2", 300.0))
+                    overlay?.moveCursor(x2.toInt(), y2.toInt(), label)
+                    if (acc.swipeDrag(x1, y1, x2, y2, args.optLong("durationMs", defaultSwipeMs()))) "ok" else "gesture_failed"
+                }
+                "press_back" -> { acc.pressBack(); "ok" }
+                "press_home" -> { acc.pressHome(); "ok" }
+                "open_recents" -> { acc.openRecents(); "ok" }
+                "open_notifications" -> { acc.openNotifications(); "ok" }
+                "open_quick_settings" -> { acc.openQuickSettings(); "ok" }
+                "open_app_info" -> if (acc.openAppInfo(args.optString("appName", ""))) "opened" else "app_not_found"
+                "uninstall_app" -> acc.uninstallApp(args.optString("appName", ""))
+                "draw_complex" -> handleDrawComplex(acc, args).toString()
+                "draw_shape" -> if (handleDrawShape(args)) "drawn" else "invalid_shape"
+                "wait" -> {
+                    val ms = args.optLong("ms", 800L).coerceIn(200L, 4000L)
+                    try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+                    "waited_${ms}ms"
+                }
+                else -> "unknown_action:$action"
+            }
+        } catch (e: Exception) {
+            "error:${e.message ?: "failed"}"
+        }
+    }
+
+    /**
+     * Draws complex objects/scenes using built-in precision templates first, and falls back
+     * to [GeminiPlannerClient.generateComplexDrawingStrokes] for any arbitrary custom request.
+     */
+    private fun handleDrawComplex(acc: GliderAccessibilityService, args: JSONObject): JSONObject {
+        val desc = args.optString("description", "").trim()
+        if (desc.isEmpty()) return JSONObject().put("error", "empty_description")
+
+        val cx = normToPxX(args.optDouble("x", 500.0))
+        val cy = normToPxY(args.optDouble("y", 500.0))
+        val minDim = minOf(screenW, screenH).toFloat()
+        val r = (args.optDouble("radius", 280.0).coerceIn(60.0, 460.0) / 1000.0 * minDim).toFloat()
+        val overlayOnly = args.optBoolean("overlayOnly", false)
+        val color = GliderDrawOverlayView.parseColorOrDefault(args.optString("color", ""))
+
+        val lower = desc.lowercase()
+        val builtInMatch = listOf(
+            "scenery", "landscape", "mountain", "house", "home", "tree", "car", "cat",
+            "fish", "stickman", "person", "rocket", "butterfly", "umbrella", "cloud",
+            "moon", "crescent", "smiley", "smile", "face", "sun", "flower", "heart",
+            "star", "spiral", "wave", "circle", "oval", "triangle", "square"
+        ).firstOrNull { lower == it || (lower.split(" ").size <= 2 && lower.contains(it)) }
+
+        overlay?.showBubble("Drawing ${desc.take(20)}")
+
+        val strokes: List<List<PointF>>
+        val source: String
+        if (builtInMatch != null && GliderShapeMath.hasBuiltIn(builtInMatch)) {
+            strokes = GliderShapeMath.generateStrokes(builtInMatch, cx, cy, r, r)
+            source = "template:$builtInMatch"
+        } else {
+            val planned = plannerClient?.generateComplexDrawingStrokes(desc, cx, cy, r, r).orEmpty()
+            if (planned.isEmpty()) {
+                return JSONObject().put("error", "could_not_plan_drawing")
+            }
+            strokes = planned
+            source = "ai_vector"
+        }
+
+        return if (overlayOnly) {
+            overlay?.drawShape(
+                GliderDrawOverlayView.Shape.MultiStroke(strokes, cx - r, cy - r - 18f, color, 8f, desc.take(24))
+            )
+            JSONObject().put("status", "drawn_overlay").put("source", source).put("strokes", strokes.size)
+        } else {
+            val totalDur = (strokes.size * 380L).coerceIn(1400L, 6500L)
+            val completed = acc.drawMultiStroke(strokes, totalDur, gapMs = 80L) { px, py ->
+                overlay?.moveCursor(px.toInt(), py.toInt(), "Drawing...")
+            }
+            JSONObject().put("status", "drawn_touch").put("source", source).put("strokesCompleted", completed)
+        }
+    }
+
     private fun handleDrawShape(args: JSONObject): Boolean {
         val kind = args.optString("shape", "").lowercase().trim()
         val color = GliderDrawOverlayView.parseColorOrDefault(args.optString("color", ""))
@@ -581,7 +780,9 @@ class GliderAgentService : Service() {
                 val cropped = Bitmap.createBitmap(bitmap, 0, 0, scaledW, scaledH)
                 val out = ByteArrayOutputStream()
                 cropped.compress(Bitmap.CompressFormat.JPEG, 75, out)
-                geminiClient?.sendScreenFrameJpeg(out.toByteArray())
+                val jpegBytes = out.toByteArray()
+                latestFrameJpeg = jpegBytes
+                geminiClient?.sendScreenFrameJpeg(jpegBytes)
                 cropped.recycle()
                 bitmap.recycle()
             } catch (_: Throwable) {
@@ -674,6 +875,8 @@ class GliderAgentService : Service() {
 
     private fun stopEverything() {
         isRunning = false
+        latestFrameJpeg = null
+        plannerClient = null
         actionExecutor?.shutdownNow()
         actionExecutor = null
         geminiClient?.close()
