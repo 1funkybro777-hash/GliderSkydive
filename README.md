@@ -13,7 +13,7 @@ Unlike a web mockup or simulated phone interface, Glider runs in the **backgroun
 ## Get the Android APK from GitHub
 
 1. Push/sync this repository to GitHub.
-2. In your GitHub repository go to **Settings → Secrets and variables → Actions** and add a secret named **`GEMINI_API_KEY`**.
+2. Optionally, in your GitHub repository go to **Settings → Secrets and variables → Actions** and add a secret named **`GEMINI_API_KEY`** (you can also enter or update your Gemini API key directly inside the app under **API Key** without rebuilding the APK).
 3. Open the **Actions** tab and run **Build Glider Android APK**.
 4. Download the **`glider-android-apk`** artifact and install `app-debug.apk` on your Android 8.0+ phone.
 

@@ -13,7 +13,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -38,6 +42,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startButton: TextView
     private lateinit var accessibilityStatus: TextView
     private lateinit var micStatus: TextView
+    private lateinit var apiKeyStatus: TextView
+    private lateinit var apiKeySubtitle: TextView
+    private lateinit var apiKeyInput: EditText
+    private lateinit var apiKeyClearButton: TextView
+    private var apiKeyVisible = false
     private var pendingStartFlow = false
 
     private val micPermissionLauncher = registerForActivityResult(
@@ -214,6 +223,125 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(permCard)
 
+        // Gemini API Key Card
+        val apiHeading = TextView(this).apply {
+            text = "API Key"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(dp(4), dp(20), 0, dp(10))
+        }
+        root.addView(apiHeading)
+
+        val apiCard = makeCard()
+        val apiHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        apiHeaderRow.addView(TextView(this).apply {
+            text = "Gemini API key"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        apiKeyStatus = TextView(this).apply { textSize = 13f }
+        apiHeaderRow.addView(apiKeyStatus)
+        apiCard.addView(apiHeaderRow)
+
+        apiKeySubtitle = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#7A7790"))
+            setPadding(0, dp(4), 0, dp(12))
+        }
+        apiCard.addView(apiKeySubtitle)
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#F7F7FC"))
+                setStroke(dp(1), Color.parseColor("#E8E6F3"))
+            }
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+        }
+        apiKeyInput = EditText(this).apply {
+            hint = "Paste Gemini API key"
+            setHintTextColor(Color.parseColor("#9B98AE"))
+            setTextColor(ink)
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            background = null
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setPadding(0, dp(10), dp(8), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggleVisibility = TextView(this).apply {
+            text = "Show"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(indigo)
+            setPadding(dp(8), dp(8), dp(2), dp(8))
+            setOnClickListener {
+                apiKeyVisible = !apiKeyVisible
+                val sel = apiKeyInput.selectionEnd
+                apiKeyInput.inputType = if (apiKeyVisible) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                apiKeyInput.typeface = Typeface.MONOSPACE
+                if (sel >= 0) apiKeyInput.setSelection(sel.coerceAtMost(apiKeyInput.text.length))
+                text = if (apiKeyVisible) "Hide" else "Show"
+            }
+        }
+        inputRow.addView(apiKeyInput)
+        inputRow.addView(toggleVisibility)
+        apiCard.addView(inputRow)
+
+        val apiButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        val saveKeyButton = TextView(this).apply {
+            text = "Save key"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(indigo)
+            }
+            setOnClickListener { saveApiKey() }
+        }
+        apiKeyClearButton = TextView(this).apply {
+            text = if (ApiKeyStore.hasBuildKey()) "Use built-in" else "Clear"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            setPadding(dp(16), dp(11), dp(16), dp(11))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#F1F0F8"))
+            }
+            setOnClickListener { clearCustomApiKey() }
+        }
+        apiButtonRow.addView(saveKeyButton)
+        apiButtonRow.addView(apiKeyClearButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(10) })
+        apiCard.addView(apiButtonRow)
+        root.addView(apiCard)
+
+        updateApiKeyUI()
+
         scroll.addView(root)
         setContentView(scroll)
     }
@@ -221,7 +349,70 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updatePermissionLabels()
+        updateApiKeyUI()
         startButton.text = if (GliderAgentService.isRunning) "Stop automating" else "Start automating"
+    }
+
+    private fun updateApiKeyUI() {
+        val customKey = ApiKeyStore.getCustomKey(this)
+        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
+        when {
+            customKey.isNotBlank() -> {
+                apiKeyStatus.text = "● Custom key"
+                apiKeyStatus.setTextColor(Color.parseColor("#10B981"))
+                apiKeySubtitle.text = "Saved encrypted on device (${ApiKeyStore.maskedPreview(customKey)})"
+                apiKeyClearButton.visibility = View.VISIBLE
+                apiKeyClearButton.text = if (buildKey.isNotBlank()) "Use built-in" else "Clear"
+            }
+            buildKey.isNotBlank() -> {
+                apiKeyStatus.text = "● Built-in key"
+                apiKeyStatus.setTextColor(Color.parseColor("#5242D6"))
+                apiKeySubtitle.text = "Using build-time key (${ApiKeyStore.maskedPreview(buildKey)}). Paste a key below to override."
+                apiKeyClearButton.visibility = View.GONE
+            }
+            else -> {
+                apiKeyStatus.text = "Missing"
+                apiKeyStatus.setTextColor(Color.parseColor("#D97706"))
+                apiKeySubtitle.text = "Paste your Gemini API key to enable voice and screen control."
+                apiKeyClearButton.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun saveApiKey() {
+        val entered = apiKeyInput.text.toString().trim()
+        if (entered.isBlank()) {
+            Toast.makeText(this, "Please enter a Gemini API key.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ApiKeyStore.save(this, entered)
+        apiKeyInput.text.clear()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(apiKeyInput.windowToken, 0)
+        apiKeyInput.clearFocus()
+        updateApiKeyUI()
+        val msg = if (GliderAgentService.isRunning) {
+            "API key saved. Restart Glider to use the new key."
+        } else {
+            "API key saved on device."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun clearCustomApiKey() {
+        ApiKeyStore.clear(this)
+        updateApiKeyUI()
+        val msg = when {
+            GliderAgentService.isRunning && ApiKeyStore.hasBuildKey() ->
+                "Switched to built-in key. Restart Glider to apply."
+            GliderAgentService.isRunning ->
+                "Custom key cleared. Restart Glider after adding a new key."
+            ApiKeyStore.hasBuildKey() ->
+                "Reverted to built-in API key."
+            else ->
+                "API key removed."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun updatePermissionLabels() {
@@ -246,12 +437,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (BuildConfig.GEMINI_API_KEY.isBlank()) {
+        if (ApiKeyStore.resolve(this).isBlank()) {
             Toast.makeText(
                 this,
-                "Add GEMINI_API_KEY in GitHub Secrets or local.properties before building.",
+                "Enter your Gemini API key below to start.",
                 Toast.LENGTH_LONG
             ).show()
+            apiKeyInput.requestFocus()
             return
         }
 
