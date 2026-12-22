@@ -522,10 +522,10 @@ class GliderAgentService : Service() {
             val uiTree = acc.getScreenTree(screenW, screenH, maxNodes = 85)
             val jpeg = latestFrameJpeg
             val step = planner.planNextAction(goal, jpeg, uiTree, history, customInstructions)
-                ?: run {
-                    history.add("step $stepIdx: planner returned no action")
-                    break
-                }
+            if (step == null) {
+                history.add("step $stepIdx: planner returned no action")
+                break
+            }
 
             lastStatus = step.status.ifBlank { "Step $stepIdx" }
             overlay?.showBubble(lastStatus.take(28))
