@@ -27,6 +27,7 @@ class GliderOverlayManager(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var drawView: GliderDrawOverlayView? = null
     private var timerPill: TextView? = null
     private var cursorContainer: LinearLayout? = null
     private var cursorBubble: TextView? = null
@@ -48,6 +49,21 @@ class GliderOverlayManager(
     fun show() {
         mainHandler.post {
             if (timerPill != null) return@post
+
+            // 0. Full-screen transparent drawing overlay (non-touch-blocking)
+            val canvasOverlay = GliderDrawOverlayView(context)
+            val drawParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            windowManager.addView(canvasOverlay, drawParams)
+            drawView = canvasOverlay
 
             // 1. Clickable top-left red live pill
             val pill = TextView(context).apply {
@@ -122,6 +138,18 @@ class GliderOverlayManager(
         }
     }
 
+    fun drawShape(shape: GliderDrawOverlayView.Shape) {
+        mainHandler.post {
+            drawView?.addShape(shape)
+        }
+    }
+
+    fun clearDrawings() {
+        mainHandler.post {
+            drawView?.clearAll()
+        }
+    }
+
     fun moveCursor(targetX: Int, targetY: Int, bubbleText: String? = null) {
         mainHandler.post {
             val view = cursorContainer ?: return@post
@@ -160,12 +188,16 @@ class GliderOverlayManager(
         mainHandler.post {
             timerRunning = false
             mainHandler.removeCallbacks(timerTick)
+            drawView?.let {
+                try { windowManager.removeView(it) } catch (_: Exception) {}
+            }
             timerPill?.let {
                 try { windowManager.removeView(it) } catch (_: Exception) {}
             }
             cursorContainer?.let {
                 try { windowManager.removeView(it) } catch (_: Exception) {}
             }
+            drawView = null
             timerPill = null
             cursorContainer = null
             cursorBubble = null

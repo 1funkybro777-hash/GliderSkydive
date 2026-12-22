@@ -15,6 +15,9 @@
     <!-- Query installed apps so Gemini can launch Camera, Instagram, Chrome, etc. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
+    <!-- Launch official Android uninstall confirmation dialog when user asks to remove an app -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
     <application
         android:allowBackup="false"
         android:label="Glider"

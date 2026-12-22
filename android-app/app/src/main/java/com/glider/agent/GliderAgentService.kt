@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -30,8 +31,11 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Background Foreground Service powering Glider across ANY Android app:
@@ -72,6 +76,7 @@ class GliderAgentService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var captureThread: HandlerThread? = null
     private var micThread: Thread? = null
+    private var actionExecutor: ExecutorService? = null
 
     private var screenW = 1080
     private var screenH = 2400
@@ -121,14 +126,11 @@ class GliderAgentService : Service() {
         }.apply { show() }
 
         initAudioTrack24k()
+        actionExecutor = Executors.newSingleThreadExecutor()
 
         val apiKey = ApiKeyStore.resolve(this)
         if (apiKey.isBlank()) {
-            android.widget.Toast.makeText(
-                this,
-                "Missing Gemini API key. Open Glider to add one.",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
+            showToast("Missing Gemini API key. Open Glider to add one.")
             stopEverything()
             stopSelf()
             return
@@ -174,7 +176,12 @@ class GliderAgentService : Service() {
                 }
 
                 override fun onToolCall(id: String, name: String, args: JSONObject) {
-                    executeAndroidAction(id, name, args)
+                    val exec = actionExecutor
+                    if (exec != null && !exec.isShutdown) {
+                        exec.execute { executeAndroidAction(id, name, args) }
+                    } else {
+                        executeAndroidAction(id, name, args)
+                    }
                 }
 
                 override fun onError(message: String) {
@@ -196,50 +203,245 @@ class GliderAgentService : Service() {
         }
     }
 
+    private fun normToPxX(v: Double): Float = (v.coerceIn(0.0, 1000.0) / 1000.0 * screenW).toFloat()
+    private fun normToPxY(v: Double): Float = (v.coerceIn(0.0, 1000.0) / 1000.0 * screenH).toFloat()
+
+    private fun parsePoints(arr: JSONArray?): List<Pair<Float, Float>> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<Pair<Float, Float>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val pt = arr.optJSONObject(i) ?: continue
+            list.add(normToPxX(pt.optDouble("x", 500.0)) to normToPxY(pt.optDouble("y", 500.0)))
+        }
+        return list
+    }
+
     private fun executeAndroidAction(callId: String, name: String, args: JSONObject) {
+        val response = JSONObject()
+
+        // Overlay drawing tools work even without AccessibilityService.
+        when (name) {
+            "draw_shape" -> {
+                val ok = handleDrawShape(args)
+                response.put("status", if (ok) "drawn" else "invalid_shape")
+                geminiClient?.sendToolResponse(callId, name, response)
+                return
+            }
+            "clear_drawings" -> {
+                overlay?.clearDrawings()
+                overlay?.showBubble("Cleared drawings")
+                geminiClient?.sendToolResponse(callId, name, response.put("status", "cleared"))
+                return
+            }
+            "wait" -> {
+                val ms = args.optLong("ms", 800L).coerceIn(200L, 5000L)
+                overlay?.showBubble("Waiting...")
+                try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+                geminiClient?.sendToolResponse(callId, name, response.put("status", "waited").put("ms", ms))
+                return
+            }
+        }
+
         val acc = GliderAccessibilityService.instance
         if (acc == null) {
             geminiClient?.sendToolResponse(callId, name, JSONObject().put("error", "accessibility_disabled"))
             return
         }
 
-        when (name) {
-            "tap" -> {
-                val px = (args.optDouble("x", 500.0) / 1000.0 * screenW).toFloat()
-                val py = (args.optDouble("y", 500.0) / 1000.0 * screenH).toFloat()
-                val label = args.optString("label", "Tap")
-                overlay?.moveCursor(px.toInt(), py.toInt(), label)
-                acc.tap(px, py)
+        try {
+            when (name) {
+                "tap" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    val label = args.optString("label", "Tap")
+                    overlay?.moveCursor(px.toInt(), py.toInt(), label)
+                    acc.tap(px, py)
+                    response.put("status", "ok")
+                }
+                "double_tap" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    val label = args.optString("label", "Double tap")
+                    overlay?.moveCursor(px.toInt(), py.toInt(), label)
+                    acc.doubleTap(px, py)
+                    response.put("status", "ok")
+                }
+                "long_press" -> {
+                    val px = normToPxX(args.optDouble("x", 500.0))
+                    val py = normToPxY(args.optDouble("y", 500.0))
+                    val dur = args.optLong("durationMs", 700L)
+                    overlay?.moveCursor(px.toInt(), py.toInt(), args.optString("label", "Hold"))
+                    acc.longPress(px, py, dur)
+                    response.put("status", "ok")
+                }
+                "swipe_drag" -> {
+                    val x1 = normToPxX(args.optDouble("x1", 500.0))
+                    val y1 = normToPxY(args.optDouble("y1", 700.0))
+                    val x2 = normToPxX(args.optDouble("x2", 500.0))
+                    val y2 = normToPxY(args.optDouble("y2", 300.0))
+                    val dur = args.optLong("durationMs", 520L)
+                    overlay?.moveCursor(x2.toInt(), y2.toInt(), args.optString("label", "Swiping"))
+                    acc.swipeDrag(x1, y1, x2, y2, dur)
+                    response.put("status", "ok")
+                }
+                "scroll" -> {
+                    val dir = args.optString("direction", "down")
+                    overlay?.showBubble("Scrolling $dir")
+                    acc.scroll(dir, screenW, screenH)
+                    response.put("status", "ok").put("direction", dir)
+                }
+                "draw_touch_path" -> {
+                    val pts = parsePoints(args.optJSONArray("points"))
+                    val dur = args.optLong("durationMs", 900L)
+                    if (pts.size >= 2) {
+                        overlay?.moveCursor(pts.last().first.toInt(), pts.last().second.toInt(), args.optString("label", "Drawing"))
+                        acc.drawGesture(pts, dur)
+                        response.put("status", "ok").put("pointsCount", pts.size)
+                    } else {
+                        response.put("error", "need_at_least_2_points")
+                    }
+                }
+                "type_text" -> {
+                    val text = args.optString("text", "")
+                    val submit = args.optBoolean("submit", false)
+                    overlay?.showBubble(text.take(28))
+                    val ok = acc.typeText(text, submit)
+                    response.put("status", if (ok) "ok" else "no_editable_field")
+                }
+                "clear_text" -> {
+                    overlay?.showBubble("Clearing text")
+                    val ok = acc.clearText()
+                    response.put("status", if (ok) "ok" else "no_editable_field")
+                }
+                "set_clipboard" -> {
+                    val text = args.optString("text", "")
+                    val ok = acc.setClipboard(text)
+                    overlay?.showBubble("Copied")
+                    response.put("status", if (ok) "ok" else "clipboard_failed")
+                }
+                "get_screen_elements" -> {
+                    val tree = acc.getScreenTree(screenW, screenH)
+                    response.put("status", "ok").put("elements", tree)
+                }
+                "click_text" -> {
+                    val query = args.optString("query", "")
+                    overlay?.showBubble("Clicking $query".take(28))
+                    val result = acc.clickByText(query)
+                    response.put("result", result)
+                }
+                "press_home" -> {
+                    overlay?.showBubble("Home")
+                    acc.pressHome()
+                    response.put("status", "ok")
+                }
+                "press_back" -> {
+                    overlay?.showBubble("Back")
+                    acc.pressBack()
+                    response.put("status", "ok")
+                }
+                "open_recents" -> {
+                    overlay?.showBubble("Recents")
+                    acc.openRecents()
+                    response.put("status", "ok")
+                }
+                "open_notifications" -> {
+                    overlay?.showBubble("Notifications")
+                    acc.openNotifications()
+                    response.put("status", "ok")
+                }
+                "open_quick_settings" -> {
+                    overlay?.showBubble("Quick Settings")
+                    acc.openQuickSettings()
+                    response.put("status", "ok")
+                }
+                "open_app" -> {
+                    val appName = args.optString("appName", "")
+                    overlay?.showBubble("Opening $appName".take(28))
+                    val ok = acc.openApp(appName)
+                    response.put("status", if (ok) "opened" else "app_not_found")
+                }
+                "list_apps" -> {
+                    val apps = acc.listInstalledApps()
+                    val arr = JSONArray()
+                    apps.forEach { arr.put(it) }
+                    response.put("status", "ok").put("apps", arr)
+                }
+                "open_url" -> {
+                    val url = args.optString("url", "")
+                    overlay?.showBubble("Opening link")
+                    val ok = acc.openUrl(url)
+                    response.put("status", if (ok) "opened" else "invalid_url")
+                }
+                "open_app_info" -> {
+                    val appName = args.optString("appName", "")
+                    overlay?.showBubble("App info: $appName".take(28))
+                    val ok = acc.openAppInfo(appName)
+                    response.put("status", if (ok) "opened" else "app_not_found")
+                }
+                "uninstall_app" -> {
+                    val appName = args.optString("appName", "")
+                    overlay?.showBubble("Uninstall $appName".take(28))
+                    val res = acc.uninstallApp(appName)
+                    response.put("result", res)
+                }
+                else -> {
+                    response.put("error", "unknown_tool:$name")
+                }
             }
-            "swipe_drag" -> {
-                val x1 = (args.optDouble("x1", 500.0) / 1000.0 * screenW).toFloat()
-                val y1 = (args.optDouble("y1", 700.0) / 1000.0 * screenH).toFloat()
-                val x2 = (args.optDouble("x2", 500.0) / 1000.0 * screenW).toFloat()
-                val y2 = (args.optDouble("y2", 300.0) / 1000.0 * screenH).toFloat()
-                overlay?.moveCursor(x2.toInt(), y2.toInt(), args.optString("label", "Moving"))
-                acc.swipeDrag(x1, y1, x2, y2)
-            }
-            "type_text" -> {
-                val text = args.optString("text", "")
-                overlay?.showBubble(text.take(28))
-                acc.typeText(text)
-            }
-            "open_app" -> {
-                val appName = args.optString("appName", "")
-                overlay?.showBubble("Opening $appName")
-                acc.openApp(appName)
-            }
-            "press_home" -> {
-                overlay?.showBubble("Home")
-                acc.pressHome()
-            }
-            "press_back" -> {
-                overlay?.showBubble("Back")
-                acc.pressBack()
-            }
+        } catch (e: Exception) {
+            response.put("error", e.message ?: "action_failed")
         }
 
-        geminiClient?.sendToolResponse(callId, name, JSONObject().put("status", "ok"))
+        geminiClient?.sendToolResponse(callId, name, response)
+    }
+
+    private fun handleDrawShape(args: JSONObject): Boolean {
+        val kind = args.optString("shape", "").lowercase().trim()
+        val color = GliderDrawOverlayView.parseColorOrDefault(args.optString("color", ""))
+        val strokeWidth = args.optDouble("strokeWidth", 10.0).toFloat().coerceIn(2f, 40f)
+        val label = args.optString("label", "").takeIf { it.isNotBlank() }
+
+        val shapeObj: GliderDrawOverlayView.Shape? = when (kind) {
+            "circle" -> {
+                val cx = normToPxX(args.optDouble("x", 500.0))
+                val cy = normToPxY(args.optDouble("y", 500.0))
+                val r = (args.optDouble("radius", 65.0).coerceIn(10.0, 480.0) / 1000.0 * minOf(screenW, screenH)).toFloat()
+                GliderDrawOverlayView.Shape.Circle(cx, cy, r, color, strokeWidth, label)
+            }
+            "rect", "box", "rectangle" -> {
+                val l = normToPxX(args.optDouble("x1", 200.0))
+                val t = normToPxY(args.optDouble("y1", 300.0))
+                val r = normToPxX(args.optDouble("x2", 800.0))
+                val b = normToPxY(args.optDouble("y2", 600.0))
+                GliderDrawOverlayView.Shape.Rect(minOf(l, r), minOf(t, b), maxOf(l, r), maxOf(t, b), color, strokeWidth, label)
+            }
+            "arrow" -> {
+                val x1 = normToPxX(args.optDouble("x1", 250.0))
+                val y1 = normToPxY(args.optDouble("y1", 500.0))
+                val x2 = normToPxX(args.optDouble("x2", 750.0))
+                val y2 = normToPxY(args.optDouble("y2", 500.0))
+                GliderDrawOverlayView.Shape.Arrow(x1, y1, x2, y2, color, strokeWidth, label)
+            }
+            "text", "label", "callout" -> {
+                val tx = normToPxX(args.optDouble("x", 500.0))
+                val ty = normToPxY(args.optDouble("y", 350.0))
+                val text = label ?: return false
+                GliderDrawOverlayView.Shape.Callout(tx, ty, color, strokeWidth, text)
+            }
+            "path", "freehand", "line" -> {
+                val pts = parsePoints(args.optJSONArray("points")).map { PointF(it.first, it.second) }
+                if (pts.size < 2) return false
+                GliderDrawOverlayView.Shape.FreePath(pts, color, strokeWidth, label)
+            }
+            else -> null
+        }
+
+        if (shapeObj != null) {
+            overlay?.drawShape(shapeObj)
+            label?.let { overlay?.showBubble(it.take(28)) }
+            return true
+        }
+        return false
     }
 
     private fun startScreenProjection(resultCode: Int, data: Intent, densityDpi: Int) {
@@ -368,6 +570,8 @@ class GliderAgentService : Service() {
 
     private fun stopEverything() {
         isRunning = false
+        actionExecutor?.shutdownNow()
+        actionExecutor = null
         geminiClient?.close()
         geminiClient = null
         overlay?.hide()
