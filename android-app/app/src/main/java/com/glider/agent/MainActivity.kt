@@ -80,7 +80,6 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GliderAgentService.EXTRA_TEACHING_MODE, prefs.getBoolean("teaching_mode", false))
                 putExtra(GliderAgentService.EXTRA_SPEED_MODE, prefs.getString("speed_mode", "balanced"))
                 putExtra(GliderAgentService.EXTRA_CUSTOM_INSTRUCTIONS, prefs.getString("custom_instructions", ""))
-                putExtra(GliderAgentService.EXTRA_SAFEGUARDS, prefs.getBoolean("safeguards", true))
             }
             ContextCompat.startForegroundService(this, serviceIntent)
             // Minimize immediately so Glider operates over REAL Android apps
@@ -243,15 +242,6 @@ class MainActivity : AppCompatActivity() {
                 "Circles buttons & guides without tapping.",
                 prefs.getBoolean("teaching_mode", false)
             ) { checked -> prefs.edit().putBoolean("teaching_mode", checked).apply() }
-        )
-
-        // 2-Tier Safeguards switch
-        settingsCard.addView(
-            makeSwitchRow(
-                "2-tier safeguards",
-                "Pause for Allow/Cancel on risky actions.",
-                prefs.getBoolean("safeguards", true)
-            ) { checked -> prefs.edit().putBoolean("safeguards", checked).apply() }
         )
 
         // Cursor & Action Speed selector
