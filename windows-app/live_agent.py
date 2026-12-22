@@ -31,8 +31,8 @@ from key_store import _config_dir
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
 
-PRIMARY_MODEL = "models/gemini-live-1"
-FALLBACK_MODEL = "models/gemini-4-live"
+PRIMARY_MODEL = "models/gemini-4-live"
+FALLBACK_MODEL = "models/gemini-live-1"
 WS_ENDPOINT = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -69,8 +69,11 @@ def _fn(
     if required:
         params["required"] = required
     decl: Dict[str, Any] = {"name": name, "description": description, "parameters": params}
-    if non_blocking:
-        decl["behavior"] = "NON_BLOCKING"
+    # Fast default mode (thinkingLevel omitted): use explicit BLOCKING so the model waits
+    # for each real action result and reliably emits toolCall in < 1 s.
+    # Thinking mode (thinkingLevel LOW): requires NON_BLOCKING (currently affected by an
+    # upstream Live API bug that loops IN_PROGRESS fillers without emitting toolCall).
+    decl["behavior"] = "NON_BLOCKING" if non_blocking else "BLOCKING"
     return decl
 
 
@@ -266,6 +269,7 @@ class GliderLiveAgent(QObject):
         speak_replies: bool = True,
         share_screen: bool = True,
         teaching_mode: bool = False,
+        thinking_mode: bool = False,
         speed_mode: str = "balanced",
         voice_name: str = "Puck",
         custom_instructions: str = "",
@@ -275,6 +279,7 @@ class GliderLiveAgent(QObject):
         self.speak_replies = speak_replies
         self.share_screen = share_screen
         self.teaching_mode = teaching_mode
+        self.thinking_mode = thinking_mode
         self.speed_mode = speed_mode
         self.voice_name = voice_name
         self.custom_instructions = custom_instructions
@@ -352,15 +357,17 @@ class GliderLiveAgent(QObject):
 
     async def _session_entry(self) -> None:
         self._send_lock = asyncio.Lock()
+        mode_str = "thinking_LOW" if self.thinking_mode else "fast_BLOCKING"
         self._log(
-            f"Session start | screen={self.actions.screen_w}x{self.actions.screen_h} "
+            f"Session start | mode={mode_str} | screen={self.actions.screen_w}x{self.actions.screen_h} "
             f"| admin={is_admin()} | teaching={self.teaching_mode} | share_screen={self.share_screen}"
         )
-        # Try primary gemini-live-1 (Thinking Mode), fall back once to gemini-4-live (fast mode)
-        ok = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=True)
+        # Primary: gemini-4-live (fast/BLOCKING by default — works on Free & Paid tiers,
+        # emits toolCall in < 1s without the upstream thinkingLevel=LOW filler-loop bug).
+        ok = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=self.thinking_mode)
         if not ok and not self._stop_event.is_set():
             self.bubble_changed.emit("Switching model...")
-            self._log(f"Falling back to {FALLBACK_MODEL}")
+            self._log(f"Falling back to {FALLBACK_MODEL} (fast_BLOCKING)")
             await self._connect_and_loop(FALLBACK_MODEL, enable_thinking=False)
 
     async def _connect_and_loop(self, model: str, enable_thinking: bool) -> bool:
@@ -480,7 +487,24 @@ class GliderLiveAgent(QObject):
                     self._log(f"TOOL -> {name}({json.dumps(args, ensure_ascii=False)[:120]})")
                     result = await asyncio.to_thread(self._execute_tool, name, args)
                     self._log(f"RESULT <- {name}: {json.dumps(result, ensure_ascii=False)[:160]}")
-                    # Do NOT include `scheduling` when thinkingLevel is LOW/MEDIUM/HIGH.
+                    # Push an immediate fresh frame before returning the BLOCKING toolResponse
+                    # so the model sees the newly opened app/page right away and chains step 2.
+                    if self.share_screen and name in (
+                        "click", "double_click", "drag", "scroll",
+                        "type_text", "hotkey", "open_app", "open_url", "focus_window",
+                    ):
+                        try:
+                            jpeg = await asyncio.to_thread(self.actions.capture_jpeg, 960, 70)
+                            await self._send_json(ws, {
+                                "realtimeInput": {
+                                    "video": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}
+                                }
+                            })
+                            self._frames_sent += 1
+                            self._emit_stats()
+                        except Exception:
+                            pass
+                    # Omit `scheduling` so this works in both BLOCKING and Thinking modes.
                     await self._send_json(ws, {
                         "toolResponse": {
                             "functionResponses": [{"id": cid, "name": name, "response": result}]

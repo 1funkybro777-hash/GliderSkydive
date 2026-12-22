@@ -388,6 +388,11 @@ class GliderMainWindow(QMainWindow):
         self._chk_teach.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_teach)
 
+        self._chk_think = QCheckBox("Thinking Mode (Beta — keep OFF for reliable actions)")
+        self._chk_think.setChecked(bool(self._settings.get("thinking_mode", False)))
+        self._chk_think.toggled.connect(self._persist_settings)
+        pref_l.addWidget(self._chk_think)
+
         speed_lbl = QLabel("Cursor & action speed")
         speed_lbl.setObjectName("fieldLabel")
         pref_l.addWidget(speed_lbl)
@@ -545,7 +550,7 @@ class GliderMainWindow(QMainWindow):
         layout.addWidget(diag_card)
 
         # ── Footer ───────────────────────────────────────────────────────────
-        footer = QLabel("Powered by Gemini Live 1 · Native Thinking Mode")
+        footer = QLabel("Powered by Gemini 4 Live · Fast Synchronous Control")
         footer.setObjectName("footer")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(footer)
@@ -571,6 +576,7 @@ class GliderMainWindow(QMainWindow):
         self._settings["speak_replies"] = self._chk_speak.isChecked()
         self._settings["share_screen"] = self._chk_screen.isChecked()
         self._settings["teaching_mode"] = self._chk_teach.isChecked()
+        self._settings["thinking_mode"] = self._chk_think.isChecked()
         self._settings["speed_mode"] = self._current_speed()
         save_settings(self._settings)
 
@@ -685,6 +691,7 @@ class GliderMainWindow(QMainWindow):
             speak_replies=self._chk_speak.isChecked(),
             share_screen=self._chk_screen.isChecked(),
             teaching_mode=self._chk_teach.isChecked(),
+            thinking_mode=self._chk_think.isChecked(),
             speed_mode=self._current_speed(),
             voice_name=str(self._settings.get("voice_name", "Puck")),
             custom_instructions=str(self._settings.get("custom_instructions", "")),
