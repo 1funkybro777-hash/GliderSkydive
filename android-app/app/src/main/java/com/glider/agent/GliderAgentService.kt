@@ -118,8 +118,20 @@ class GliderAgentService : Service() {
 
         initAudioTrack24k()
 
+        val apiKey = ApiKeyStore.resolve(this)
+        if (apiKey.isBlank()) {
+            android.widget.Toast.makeText(
+                this,
+                "Missing Gemini API key. Open Glider to add one.",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            stopEverything()
+            stopSelf()
+            return
+        }
+
         geminiClient = GeminiLiveClient(
-            apiKey = BuildConfig.GEMINI_API_KEY,
+            apiKey = apiKey,
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
                     overlay?.showBubble("Listening")
