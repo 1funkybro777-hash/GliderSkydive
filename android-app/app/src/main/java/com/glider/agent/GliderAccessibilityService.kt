@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -15,10 +16,13 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Full-control Android AccessibilityService powering Glider across ANY installed app:
- * - Touch gestures: tap, double-tap, long-press, swipe/drag, scroll, multi-point touch drawing
+ * - Touch gestures: tap, double-tap, long-press, swipe/drag, scroll
+ * - Smooth Bezier touch drawing + exact parametric shapes (circle, oval, heart, star, smiley, sun, flower, etc.)
  * - Smart UI understanding: dumps visible interactive elements with 0-1000 coordinates
  * - Direct text/clipboard control and click-by-label
  * - System navigation: Home, Back, Recents, Notifications, Quick Settings
@@ -111,36 +115,116 @@ class GliderAccessibilityService : AccessibilityService() {
         y1: Float,
         x2: Float,
         y2: Float,
-        durationMs: Long = 520,
+        durationMs: Long = 420,
         onDone: (() -> Unit)? = null,
     ) {
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(120, 3000))
+        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100, 3000))
         dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
     }
 
+    private fun buildSmoothPath(points: List<PointF>): Path {
+        val path = Path()
+        if (points.isEmpty()) return path
+        path.moveTo(points[0].x, points[0].y)
+        if (points.size == 2) {
+            path.lineTo(points[1].x, points[1].y)
+            return path
+        }
+        for (i in 1 until points.size - 1) {
+            val midX = (points[i].x + points[i + 1].x) * 0.5f
+            val midY = (points[i].y + points[i + 1].y) * 0.5f
+            path.quadTo(points[i].x, points[i].y, midX, midY)
+        }
+        val last = points.last()
+        path.lineTo(last.x, last.y)
+        return path
+    }
+
     /**
-     * Draws a real continuous touch stroke along [points] (pixel coordinates).
+     * Draws a smooth continuous Bezier touch stroke along [points] (pixel coordinates).
      * Works inside Paint/Sketch apps, Instagram Story drawing, WhatsApp Doodle, etc.
      */
     fun drawGesture(
         points: List<Pair<Float, Float>>,
-        durationMs: Long = 800,
+        durationMs: Long = 950,
         onDone: (() -> Unit)? = null,
     ): Boolean {
         if (points.size < 2) return false
-        val path = Path().apply {
-            moveTo(points[0].first, points[0].second)
-            for (i in 1 until points.size) {
-                lineTo(points[i].first, points[i].second)
-            }
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(150, 5000))
+        val path = buildSmoothPath(points.map { PointF(it.first, it.second) })
+        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(180, 5000))
         dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
         return true
+    }
+
+    /**
+     * Draws multiple sequential strokes, lifting the virtual finger between each stroke
+     * (essential for multi-part drawings like smiley faces, suns, flowers, crosses, and arrows).
+     * Runs synchronously on the calling background worker thread.
+     */
+    fun drawMultiStroke(
+        strokes: List<List<PointF>>,
+        totalDurationMs: Long = 1600,
+        gapMs: Long = 90,
+        onProgress: ((Float, Float) -> Unit)? = null,
+    ): Int {
+        val valid = strokes.filter { it.size >= 2 }
+        if (valid.isEmpty()) return 0
+        val perStroke = (totalDurationMs / valid.size).coerceIn(220L, 1800L)
+        var completed = 0
+        for (strokePts in valid) {
+            if (Thread.currentThread().isInterrupted) break
+            val lastPt = strokePts.last()
+            onProgress?.invoke(lastPt.x, lastPt.y)
+            val path = buildSmoothPath(strokePts)
+            val stroke = GestureDescription.StrokeDescription(path, 0, perStroke)
+            val latch = CountDownLatch(1)
+            val dispatched = dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        completed++
+                        latch.countDown()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        latch.countDown()
+                    }
+                },
+                null
+            )
+            if (dispatched) {
+                try {
+                    latch.await(perStroke + 1200L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            if (valid.size > 1) {
+                try { Thread.sleep(gapMs) } catch (_: InterruptedException) { break }
+            }
+        }
+        return completed
+    }
+
+    /**
+     * Draws a mathematically accurate geometric or expressive shape with real touch input
+     * inside Paint/Sketch/Story/Doodle apps using [GliderShapeMath].
+     */
+    fun drawTouchShape(
+        shapeName: String,
+        cx: Float,
+        cy: Float,
+        radiusX: Float,
+        radiusY: Float,
+        durationMs: Long = 1400,
+        onProgress: ((Float, Float) -> Unit)? = null,
+    ): Int {
+        val strokes = GliderShapeMath.generateStrokes(shapeName, cx, cy, radiusX, radiusY)
+        return drawMultiStroke(strokes, durationMs, gapMs = 90L, onProgress = onProgress)
     }
 
     /** Convenience scroll helper in a cardinal direction. */

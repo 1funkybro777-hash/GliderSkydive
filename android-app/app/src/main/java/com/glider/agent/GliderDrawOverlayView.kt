@@ -14,7 +14,8 @@ import kotlin.math.sin
 
 /**
  * Full-screen transparent, non-touch-blocking Canvas overlay that lets Glider
- * draw circles, boxes, arrows, freehand paths, and callout text over ANY app.
+ * draw crisp circles, ovals, boxes, arrows, hearts, stars, smiley faces, suns,
+ * flowers, smooth Bezier freehand paths, and callout text over ANY app.
  */
 class GliderDrawOverlayView(context: Context) : View(context) {
 
@@ -27,6 +28,16 @@ class GliderDrawOverlayView(context: Context) : View(context) {
             val cx: Float,
             val cy: Float,
             val radius: Float,
+            override val color: Int,
+            override val strokeWidth: Float,
+            override val label: String?,
+        ) : Shape()
+
+        data class Oval(
+            val cx: Float,
+            val cy: Float,
+            val rx: Float,
+            val ry: Float,
             override val color: Int,
             override val strokeWidth: Float,
             override val label: String?,
@@ -54,6 +65,15 @@ class GliderDrawOverlayView(context: Context) : View(context) {
 
         data class FreePath(
             val points: List<PointF>,
+            override val color: Int,
+            override val strokeWidth: Float,
+            override val label: String?,
+        ) : Shape()
+
+        data class MultiStroke(
+            val strokes: List<List<PointF>>,
+            val badgeX: Float,
+            val badgeY: Float,
             override val color: Int,
             override val strokeWidth: Float,
             override val label: String?,
@@ -88,13 +108,12 @@ class GliderDrawOverlayView(context: Context) : View(context) {
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#D90B0F15")
+        color = Color.parseColor("#E60B0F15")
     }
 
     fun addShape(shape: Shape) {
         synchronized(shapes) {
             shapes.add(shape)
-            // Keep overlay uncluttered
             if (shapes.size > 40) shapes.removeAt(0)
         }
         postInvalidate()
@@ -105,6 +124,24 @@ class GliderDrawOverlayView(context: Context) : View(context) {
         postInvalidate()
     }
 
+    private fun buildSmoothPath(points: List<PointF>): Path {
+        val path = Path()
+        if (points.isEmpty()) return path
+        path.moveTo(points[0].x, points[0].y)
+        if (points.size == 2) {
+            path.lineTo(points[1].x, points[1].y)
+            return path
+        }
+        for (i in 1 until points.size - 1) {
+            val midX = (points[i].x + points[i + 1].x) * 0.5f
+            val midY = (points[i].y + points[i + 1].y) * 0.5f
+            path.quadTo(points[i].x, points[i].y, midX, midY)
+        }
+        val last = points.last()
+        path.lineTo(last.x, last.y)
+        return path
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val snapshot = synchronized(shapes) { shapes.toList() }
@@ -113,26 +150,25 @@ class GliderDrawOverlayView(context: Context) : View(context) {
             strokePaint.strokeWidth = shape.strokeWidth
             when (shape) {
                 is Shape.Circle -> {
-                    fillPaint.color = Color.argb(
-                        38,
-                        Color.red(shape.color),
-                        Color.green(shape.color),
-                        Color.blue(shape.color)
-                    )
+                    fillPaint.color = Color.argb(36, Color.red(shape.color), Color.green(shape.color), Color.blue(shape.color))
                     canvas.drawCircle(shape.cx, shape.cy, shape.radius, fillPaint)
                     canvas.drawCircle(shape.cx, shape.cy, shape.radius, strokePaint)
                     shape.label?.takeIf { it.isNotBlank() }?.let {
                         drawBadge(canvas, shape.cx - shape.radius, shape.cy - shape.radius - 16f, it, shape.color)
                     }
                 }
+                is Shape.Oval -> {
+                    val ovalRect = RectF(shape.cx - shape.rx, shape.cy - shape.ry, shape.cx + shape.rx, shape.cy + shape.ry)
+                    fillPaint.color = Color.argb(32, Color.red(shape.color), Color.green(shape.color), Color.blue(shape.color))
+                    canvas.drawOval(ovalRect, fillPaint)
+                    canvas.drawOval(ovalRect, strokePaint)
+                    shape.label?.takeIf { it.isNotBlank() }?.let {
+                        drawBadge(canvas, ovalRect.left, ovalRect.top - 16f, it, shape.color)
+                    }
+                }
                 is Shape.Rect -> {
                     val rect = RectF(shape.left, shape.top, shape.right, shape.bottom)
-                    fillPaint.color = Color.argb(
-                        30,
-                        Color.red(shape.color),
-                        Color.green(shape.color),
-                        Color.blue(shape.color)
-                    )
+                    fillPaint.color = Color.argb(28, Color.red(shape.color), Color.green(shape.color), Color.blue(shape.color))
                     canvas.drawRoundRect(rect, 20f, 20f, fillPaint)
                     canvas.drawRoundRect(rect, 20f, 20f, strokePaint)
                     shape.label?.takeIf { it.isNotBlank() }?.let {
@@ -162,16 +198,20 @@ class GliderDrawOverlayView(context: Context) : View(context) {
                 }
                 is Shape.FreePath -> {
                     if (shape.points.size >= 2) {
-                        val path = Path().apply {
-                            moveTo(shape.points[0].x, shape.points[0].y)
-                            for (i in 1 until shape.points.size) {
-                                lineTo(shape.points[i].x, shape.points[i].y)
-                            }
-                        }
-                        canvas.drawPath(path, strokePaint)
+                        canvas.drawPath(buildSmoothPath(shape.points), strokePaint)
                         shape.label?.takeIf { it.isNotBlank() }?.let {
                             drawBadge(canvas, shape.points.first().x, shape.points.first().y - 16f, it, shape.color)
                         }
+                    }
+                }
+                is Shape.MultiStroke -> {
+                    for (stroke in shape.strokes) {
+                        if (stroke.size >= 2) {
+                            canvas.drawPath(buildSmoothPath(stroke), strokePaint)
+                        }
+                    }
+                    shape.label?.takeIf { it.isNotBlank() }?.let {
+                        drawBadge(canvas, shape.badgeX, shape.badgeY, it, shape.color)
                     }
                 }
                 is Shape.Callout -> {
@@ -201,7 +241,7 @@ class GliderDrawOverlayView(context: Context) : View(context) {
     }
 
     companion object {
-        fun parseColorOrDefault(raw: String?, fallback: Int = Color.parseColor("#FF5252")): Int {
+        fun parseColorOrDefault(raw: String?, fallback: Int = Color.parseColor("#FF453A")): Int {
             if (raw.isNullOrBlank()) return fallback
             return try {
                 Color.parseColor(raw.trim())
