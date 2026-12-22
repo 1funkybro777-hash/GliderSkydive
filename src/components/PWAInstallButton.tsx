@@ -24,12 +24,12 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       <button
         type="button"
         onClick={install}
-        className={`inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 font-medium text-slate-950 transition-colors hover:bg-sky-400 active:scale-[0.98] whitespace-nowrap shrink-0 ${
-          compact ? 'min-h-[40px] px-3 py-1.5 text-xs' : 'min-h-[40px] px-4 py-2 text-sm'
+        className={`inline-flex items-center justify-center gap-2 rounded-full bg-[#5242D6] font-medium text-white transition-colors hover:bg-[#4636C4] active:scale-[0.98] whitespace-nowrap shrink-0 ${
+          compact ? 'min-h-[38px] px-3.5 py-1.5 text-xs' : 'min-h-[42px] px-4 py-2 text-sm'
         }`}
       >
         <Download className="h-4 w-4 shrink-0" />
-        <span>Install App</span>
+        <span>Install</span>
       </button>
     );
   }
@@ -40,39 +40,36 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className={`inline-flex items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 font-medium text-slate-100 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0 ${
-            compact ? 'min-h-[40px] px-3 py-1.5 text-xs' : 'min-h-[40px] px-3.5 py-2 text-sm'
-          }`}
+          className="inline-flex min-h-[38px] items-center justify-center gap-2 rounded-full border border-[#E5E3F1] bg-white px-3.5 py-1.5 text-xs font-medium text-[#1A1829] hover:bg-[#F3F1FC] whitespace-nowrap shrink-0"
         >
-          <Smartphone className="h-4 w-4 shrink-0" />
+          <Smartphone className="h-4 w-4 shrink-0 text-[#5242D6]" />
           <span>Add to Home</span>
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center">
-            <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#11161D] p-6">
+          <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 p-4 backdrop-blur-sm sm:items-center">
+            <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-xl">
               <div className="flex items-start justify-between gap-4">
-                <h3 className="font-display text-lg font-semibold text-slate-100">
+                <h3 className="font-display text-lg font-semibold text-[#1A1829]">
                   Install on iPhone or iPad
                 </h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-white/5 hover:text-slate-100"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F3F1FC] text-[#5242D6]"
                   aria-label="Close guide"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <ol className="mt-4 space-y-2.5 text-sm leading-relaxed text-slate-300">
-                <li>1. Tap the Share button in the Safari toolbar.</li>
+              <ol className="mt-4 space-y-2.5 text-sm leading-relaxed text-[#646179]">
+                <li>1. Tap the Share button in Safari.</li>
                 <li>2. Scroll down and tap Add to Home Screen.</li>
-                <li>3. Launch Glider directly from your home screen.</li>
               </ol>
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(false)}
-                className="mt-5 min-h-[44px] w-full rounded-lg bg-white/10 text-sm font-medium text-slate-100 transition-colors hover:bg-white/15"
+                className="mt-5 min-h-[44px] w-full rounded-2xl bg-[#5242D6] text-sm font-semibold text-white"
               >
                 Done
               </button>
@@ -88,12 +85,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       <button
         type="button"
         onClick={onShowAndroidGuide}
-        className={`inline-flex items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 font-medium text-slate-100 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0 ${
-          compact ? 'min-h-[40px] px-3 py-1.5 text-xs' : 'min-h-[40px] px-3.5 py-2 text-sm'
-        }`}
+        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-full border border-[#E5E3F1] bg-white px-3 text-xs font-medium text-[#1A1829] hover:bg-[#F3F1FC] whitespace-nowrap shrink-0"
       >
-        <Smartphone className="h-4 w-4 shrink-0" />
-        <span>Android App</span>
+        <Smartphone className="h-3.5 w-3.5 text-[#5242D6]" />
+        <span>APK</span>
       </button>
     );
   }
@@ -108,10 +103,10 @@ export const OfflineIndicator: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed bottom-20 left-4 right-4 z-50 flex items-center gap-2.5 rounded-xl border border-amber-400/30 bg-[#1B1710] px-4 py-2.5 text-xs font-medium text-amber-200 shadow-lg sm:bottom-5 sm:right-auto"
+      className="fixed bottom-5 left-4 right-4 z-50 mx-auto flex max-w-sm items-center gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 shadow-lg"
     >
-      <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
-      <span>Offline mode — saved sessions remain viewable. Live Gemini requires internet.</span>
+      <WifiOff className="h-4 w-4 shrink-0 text-amber-600" />
+      <span>Offline mode — reconnect for Gemini Live voice.</span>
     </div>
   );
 };

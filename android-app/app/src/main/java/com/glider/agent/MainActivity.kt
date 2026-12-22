@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -14,6 +15,10 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,23 +26,32 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 /**
- * Minimal launcher Activity: displays ONLY the giant cobalt-blue GO button.
- * The moment you tap GO and approve permissions, Glider moves to the background
- * (moveTaskToBack(true)) and runs as a floating overlay + foreground service
- * across every real app on your Android phone.
+ * Clean light lavender-indigo launcher screen matching the companion design.
+ * Provides real toggles for Speak replies, Share screen images, Visual planning,
+ * live Accessibility & Microphone permission rows, and a primary "Start automating"
+ * button that launches GliderAgentService and immediately minimizes to the background.
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
+    private val prefs by lazy { getSharedPreferences("glider_prefs", Context.MODE_PRIVATE) }
+
+    private lateinit var startButton: TextView
+    private lateinit var accessibilityStatus: TextView
+    private lateinit var micStatus: TextView
+    private var pendingStartFlow = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true
-        if (micGranted) {
-            requestScreenCaptureAndGoBackground()
+        val shouldStart = pendingStartFlow
+        pendingStartFlow = false
+        updatePermissionLabels()
+        if (results[Manifest.permission.RECORD_AUDIO] == true) {
+            if (shouldStart) {
+                requestScreenCaptureAndGoBackground()
+            }
         } else {
-            statusText.text = "Microphone permission is required for voice control"
+            Toast.makeText(this, "Microphone permission is required for voice control", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -49,59 +63,178 @@ class MainActivity : AppCompatActivity() {
                 action = GliderAgentService.ACTION_START
                 putExtra(GliderAgentService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(GliderAgentService.EXTRA_RESULT_DATA, result.data)
+                putExtra(GliderAgentService.EXTRA_SPEAK_REPLIES, prefs.getBoolean("speak_replies", true))
+                putExtra(GliderAgentService.EXTRA_SHARE_SCREEN, prefs.getBoolean("share_screen", true))
+                putExtra(GliderAgentService.EXTRA_PLANNING, prefs.getString("planning", "live_only"))
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            // Immediately minimize so the user interacts with their REAL Android apps
+            // Minimize immediately so Glider operates over REAL Android apps
             moveTaskToBack(true)
-        } else {
-            statusText.text = "Screen capture cancelled"
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val bg = Color.parseColor("#F7F7FC")
+        val indigo = Color.parseColor("#5242D6")
+        val ink = Color.parseColor("#1A1829")
+        val muted = Color.parseColor("#646179")
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            isFillViewport = true
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#050608"))
-            setPadding(48, 48, 48, 48)
+            setPadding(dp(20), dp(24), dp(20), dp(28))
         }
 
-        val goButton = TextView(this).apply {
-            text = "GO"
-            textSize = 26f
+        // Top Brand Row
+        val header = TextView(this).apply {
+            text = "Glider"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }
+        root.addView(header)
+
+        // Hero Prompt
+        val title = TextView(this).apply {
+            text = "How can I help?"
+            textSize = 30f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(ink)
+            setPadding(0, dp(28), 0, dp(6))
+        }
+        val subtitle = TextView(this).apply {
+            text = "Tap Start and say \"Open Clock\""
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            setPadding(0, 0, 0, dp(24))
+        }
+        root.addView(title)
+        root.addView(subtitle)
+
+        // Primary Indigo "Start automating" button
+        startButton = TextView(this).apply {
+            text = "Start automating"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
+            setPadding(dp(20), dp(16), dp(20), dp(16))
             background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1D5BFF"))
+                cornerRadius = dp(18).toFloat()
+                setColor(indigo)
             }
-            val sizePx = (200 * resources.displayMetrics.density).toInt()
-            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
             setOnClickListener { startBackgroundFlow() }
         }
+        root.addView(startButton)
 
-        statusText = TextView(this).apply {
-            text = "Tap GO to run Glider in the background"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 40, 0, 0)
+        // Mode & Privacy Settings Card
+        val settingsCard = makeCard()
+        val cardTitle = TextView(this).apply {
+            text = "Gemini Live  ·  Beta"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(0, 0, 0, dp(14))
         }
+        settingsCard.addView(cardTitle)
 
-        root.addView(goButton)
-        root.addView(statusText)
-        setContentView(root)
+        // Speak replies switch
+        settingsCard.addView(
+            makeSwitchRow(
+                "Speak replies",
+                "Stays quiet during actions.",
+                prefs.getBoolean("speak_replies", true)
+            ) { checked -> prefs.edit().putBoolean("speak_replies", checked).apply() }
+        )
+
+        // Share screen images switch
+        settingsCard.addView(
+            makeSwitchRow(
+                "Share screen images",
+                "During live sessions only.",
+                prefs.getBoolean("share_screen", true)
+            ) { checked -> prefs.edit().putBoolean("share_screen", checked).apply() }
+        )
+
+        // Visual planning radio group
+        val planLabel = TextView(this).apply {
+            text = "Visual planning"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        settingsCard.addView(planLabel)
+
+        val radioGroup = RadioGroup(this)
+        val savedPlan = prefs.getString("planning", "live_only")
+        listOf(
+            "live_only" to "Live tools only",
+            "flash" to "Computer Use · Flash",
+            "flash_lite" to "Computer Use · Flash-Lite"
+        ).forEach { (id, label) ->
+            val rb = RadioButton(this).apply {
+                text = label
+                setTextColor(ink)
+                isChecked = savedPlan == id
+                setOnClickListener { prefs.edit().putString("planning", id).apply() }
+            }
+            radioGroup.addView(rb)
+        }
+        settingsCard.addView(radioGroup)
+        root.addView(settingsCard, spacedParams(dp(22)))
+
+        // Permissions Card
+        val permHeading = TextView(this).apply {
+            text = "Permissions"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(dp(4), dp(20), 0, dp(10))
+        }
+        root.addView(permHeading)
+
+        val permCard = makeCard()
+        accessibilityStatus = TextView(this).apply { textSize = 13f }
+        micStatus = TextView(this).apply { textSize = 13f }
+
+        permCard.addView(makePermRow("Accessibility", accessibilityStatus) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        permCard.addView(makePermRow("Microphone", micStatus) {
+            micPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        })
+        root.addView(permCard)
+
+        scroll.addView(root)
+        setContentView(scroll)
     }
 
     override fun onResume() {
         super.onResume()
-        if (GliderAgentService.isRunning) {
-            statusText.text = "Running in background — tap GO to stop"
-        } else {
-            statusText.text = "Tap GO to run Glider in the background"
-        }
+        updatePermissionLabels()
+        startButton.text = if (GliderAgentService.isRunning) "Stop automating" else "Start automating"
+    }
+
+    private fun updatePermissionLabels() {
+        val accOn = GliderAccessibilityService.instance != null
+        accessibilityStatus.text = if (accOn) "● Active" else "Tap to enable"
+        accessibilityStatus.setTextColor(Color.parseColor(if (accOn) "#10B981" else "#646179"))
+
+        val micOn = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        micStatus.text = if (micOn) "● Active" else "Tap to allow"
+        micStatus.setTextColor(Color.parseColor(if (micOn) "#10B981" else "#646179"))
     }
 
     private fun startBackgroundFlow() {
@@ -109,39 +242,31 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, GliderAgentService::class.java).apply {
                 action = GliderAgentService.ACTION_STOP
             })
-            statusText.text = "Stopped"
+            startButton.text = "Start automating"
             return
         }
 
         if (BuildConfig.GEMINI_API_KEY.isBlank()) {
             Toast.makeText(
                 this,
-                "Add GEMINI_API_KEY to local.properties or GitHub Secrets before building.",
+                "Add GEMINI_API_KEY in GitHub Secrets or local.properties before building.",
                 Toast.LENGTH_LONG
             ).show()
             return
         }
 
-        // 1. Require "Display over other apps" permission for floating cursor & timer pill
         if (!Settings.canDrawOverlays(this)) {
-            statusText.text = "Enable 'Display over other apps' for Glider"
             startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             )
             return
         }
 
-        // 2. Require Accessibility Service for real taps, drags, typing, and opening apps
         if (GliderAccessibilityService.instance == null) {
-            statusText.text = "Enable 'Glider Screen Control' in Accessibility settings"
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
 
-        // 3. Request Microphone (+ notifications on Android 13+)
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -150,6 +275,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
+            pendingStartFlow = true
             micPermissionLauncher.launch(missing.toTypedArray())
             return
         }
@@ -161,4 +287,74 @@ class MainActivity : AppCompatActivity() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
+
+    private fun makeCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(18), dp(18), dp(18))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(Color.WHITE)
+            setStroke(dp(1), Color.parseColor("#E8E6F3"))
+        }
+    }
+
+    private fun makeSwitchRow(
+        titleText: String,
+        descText: String,
+        initial: Boolean,
+        onToggle: (Boolean) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(TextView(this).apply {
+            text = titleText
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#1A1829"))
+        })
+        col.addView(TextView(this).apply {
+            text = descText
+            textSize = 12f
+            setTextColor(Color.parseColor("#7A7790"))
+        })
+        val sw = Switch(this).apply {
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
+        }
+        row.addView(col)
+        row.addView(sw)
+        return row
+    }
+
+    private fun makePermRow(titleText: String, statusView: TextView, onClick: () -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { onClick() }
+            addView(TextView(this@MainActivity).apply {
+                text = titleText
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#1A1829"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(statusView)
+        }
+    }
+
+    private fun spacedParams(topMargin: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, topMargin, 0, 0) }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }

@@ -19,8 +19,8 @@ export default defineConfig(() => {
           short_name: 'Glider',
           description:
             'Real-time Gemini voice and screen-vision assistant with live visual overlays, step-by-step guidance, and Android PWA support.',
-          theme_color: '#090C10',
-          background_color: '#090C10',
+          theme_color: '#F7F7FC',
+          background_color: '#F7F7FC',
           display: 'standalone',
           orientation: 'any',
           start_url: '/',

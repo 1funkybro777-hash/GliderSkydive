@@ -45,6 +45,9 @@ class GliderAgentService : Service() {
         const val ACTION_STOP = "com.glider.agent.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_SPEAK_REPLIES = "speak_replies"
+        const val EXTRA_SHARE_SCREEN = "share_screen"
+        const val EXTRA_PLANNING = "planning"
         private const val CHANNEL_ID = "glider_live_channel"
         private const val NOTIF_ID = 1001
 
@@ -52,6 +55,9 @@ class GliderAgentService : Service() {
         var isRunning: Boolean = false
             private set
     }
+
+    private var speakReplies = true
+    private var shareScreenImages = true
 
     private var overlay: GliderOverlayManager? = null
     private var geminiClient: GeminiLiveClient? = null
@@ -76,6 +82,8 @@ class GliderAgentService : Service() {
                 stopSelf()
             }
             ACTION_START -> {
+                speakReplies = intent.getBooleanExtra(EXTRA_SPEAK_REPLIES, true)
+                shareScreenImages = intent.getBooleanExtra(EXTRA_SHARE_SCREEN, true)
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -115,12 +123,16 @@ class GliderAgentService : Service() {
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
                     overlay?.showBubble("Listening")
-                    startScreenProjection(resultCode, resultData, metrics.densityDpi)
+                    if (shareScreenImages) {
+                        startScreenProjection(resultCode, resultData, metrics.densityDpi)
+                    }
                     startMicCapture16k()
                 }
 
                 override fun onAudioChunk(pcm24k: ByteArray) {
-                    audioTrack?.write(pcm24k, 0, pcm24k.size)
+                    if (speakReplies) {
+                        audioTrack?.write(pcm24k, 0, pcm24k.size)
+                    }
                 }
 
                 override fun onInterrupted() {
