@@ -25,8 +25,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -66,6 +68,8 @@ class GliderAgentService : Service() {
     private var imageReader: ImageReader? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var projectionCallback: MediaProjection.Callback? = null
     private var captureThread: HandlerThread? = null
     private var micThread: Thread? = null
 
@@ -133,12 +137,28 @@ class GliderAgentService : Service() {
         geminiClient = GeminiLiveClient(
             apiKey = apiKey,
             listener = object : GeminiLiveClient.Listener {
+                override fun onSocketOpen() {
+                    if (!isRunning) return
+                    overlay?.showBubble("Setting up...")
+                }
+
                 override fun onReady() {
+                    if (!isRunning) return
                     overlay?.showBubble("Listening")
                     if (shareScreenImages) {
-                        startScreenProjection(resultCode, resultData, metrics.densityDpi)
+                        try {
+                            startScreenProjection(resultCode, resultData, metrics.densityDpi)
+                        } catch (e: Exception) {
+                            showToast("Screen capture failed: ${e.message ?: "unknown error"}")
+                        }
                     }
-                    startMicCapture16k()
+                    try {
+                        startMicCapture16k()
+                    } catch (e: Exception) {
+                        showToast("Mic failed: ${e.message ?: "unknown error"}")
+                        stopEverything()
+                        stopSelf()
+                    }
                 }
 
                 override fun onAudioChunk(pcm24k: ByteArray) {
@@ -159,6 +179,7 @@ class GliderAgentService : Service() {
 
                 override fun onError(message: String) {
                     overlay?.showBubble(message.take(36))
+                    showToast(message)
                 }
 
                 override fun onClosed() {
@@ -167,6 +188,12 @@ class GliderAgentService : Service() {
                 }
             }
         ).also { it.connect() }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun executeAndroidAction(callId: String, name: String, args: JSONObject) {
@@ -257,6 +284,19 @@ class GliderAgentService : Service() {
                 image.close()
             }
         }, handler)
+
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                mainHandler.post {
+                    if (isRunning) {
+                        stopEverything()
+                        stopSelf()
+                    }
+                }
+            }
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, handler)
 
         virtualDisplay = projection.createVirtualDisplay(
             "GliderScreen",
@@ -350,7 +390,14 @@ class GliderAgentService : Service() {
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
-        mediaProjection?.stop()
+        val cb = projectionCallback
+        projectionCallback = null
+        mediaProjection?.apply {
+            if (cb != null) {
+                try { unregisterCallback(cb) } catch (_: Exception) {}
+            }
+            try { stop() } catch (_: Exception) {}
+        }
         mediaProjection = null
         captureThread?.quitSafely()
         captureThread = null
