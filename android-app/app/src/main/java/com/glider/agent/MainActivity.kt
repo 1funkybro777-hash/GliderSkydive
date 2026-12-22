@@ -312,7 +312,7 @@ class MainActivity : AppCompatActivity() {
         settingsCard.addView(
             makeSwitchRow(
                 "Live screen vision",
-                "Streams sharp 720p frames in RAM only.",
+                "Low-latency 640p video stream in RAM only.",
                 prefs.getBoolean("share_screen", true)
             ) { checked -> prefs.edit().putBoolean("share_screen", checked).apply() }
         )
@@ -523,7 +523,7 @@ class MainActivity : AppCompatActivity() {
 
         // Subtle footer branding
         body.addView(TextView(this).apply {
-            text = "Powered by Gemini 4 Live + Gemini Helium Thinking"
+            text = "Powered by Gemini Live 1 · Native Thinking Mode"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#8A9AB0"))

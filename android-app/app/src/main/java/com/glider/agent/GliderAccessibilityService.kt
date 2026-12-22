@@ -287,6 +287,27 @@ class GliderAccessibilityService : AccessibilityService() {
         return ok
     }
 
+    /**
+     * Compound input action (like droid-agent's type_into):
+     * optionally clicks [targetQuery] first to focus the field, waits briefly,
+     * enters [text] (with clipboard paste fallback), and optionally submits.
+     */
+    fun typeInto(text: String, targetQuery: String = "", submit: Boolean = false): String {
+        if (targetQuery.isNotBlank()) {
+            val clickRes = clickByText(targetQuery)
+            if (clickRes == "not_found" || clickRes == "no_active_window") {
+                return "target_not_found:$targetQuery"
+            }
+            try { Thread.sleep(280L) } catch (_: InterruptedException) {}
+        }
+        val ok = typeText(text, submit)
+        return if (ok) {
+            if (submit) "typed_and_submitted" else "typed"
+        } else {
+            "no_editable_field"
+        }
+    }
+
     /** Clears text from the currently focused or first editable input field. */
     fun clearText(): Boolean = typeText("", submit = false)
 
