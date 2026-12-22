@@ -20,12 +20,19 @@ import java.util.concurrent.TimeUnit
 class GeminiLiveClient(
     private val apiKey: String,
     private val voiceName: String = "Zephyr",
+    private val teachingMode: Boolean = false,
+    private val speedMode: String = "balanced",
+    private val customInstructions: String = "",
+    private val safeguardsEnabled: Boolean = true,
     private val listener: Listener,
 ) {
     interface Listener {
         fun onSocketOpen() {}
         fun onReady()
         fun onAudioChunk(pcm24k: ByteArray)
+        fun onOutputTranscript(text: String) {}
+        fun onInputTranscript(text: String) {}
+        fun onTurnComplete() {}
         fun onInterrupted()
         fun onToolCall(id: String, name: String, args: JSONObject)
         fun onError(message: String)
@@ -169,16 +176,36 @@ class GeminiLiveClient(
             .put(
                 fnDeclTyped(
                     "draw_touch_path",
-                    "Draw a real finger stroke inside drawing/paint/story apps along 0-1000 coordinate points.",
+                    "Draw a smooth Bezier freehand stroke inside drawing/paint/story apps along 0-1000 coordinate points. For geometric shapes like circles, ovals, hearts, stars, smiley faces, suns, or flowers, ALWAYS use draw_touch_shape instead.",
                     mapOf(
                         "points" to JSONObject()
                             .put("type", "ARRAY")
                             .put("description", "Ordered list of points (0-1000 coords) to draw through.")
                             .put("items", pointItemSchema),
-                        "durationMs" to prop("NUMBER", "Stroke duration in ms (default 900)."),
+                        "durationMs" to prop("NUMBER", "Stroke duration in ms (default 950)."),
                         "label" to prop("STRING", "Short description.")
                     ),
                     listOf("points")
+                )
+            )
+            .put(
+                fnDeclTyped(
+                    "draw_touch_shape",
+                    "Draw a mathematically PERFECT smooth geometric or expressive shape with real finger strokes inside Paint, Sketch, Whiteboard, Instagram Story, or WhatsApp Doodle apps.",
+                    mapOf(
+                        "shape" to prop(
+                            "STRING",
+                            "One of: circle, oval, square, rect, triangle, diamond, pentagon, hexagon, star, heart, spiral, wave, zigzag, checkmark, cross, plus, smiley, sun, flower, arrow, line."
+                        ),
+                        "x" to prop("NUMBER", "Center X coordinate (0-1000, default 500)."),
+                        "y" to prop("NUMBER", "Center Y coordinate (0-1000, default 500)."),
+                        "radius" to prop("NUMBER", "Uniform radius in 0-1000 units (default 180)."),
+                        "radiusX" to prop("NUMBER", "Optional horizontal radius (0-1000) for oval/rect."),
+                        "radiusY" to prop("NUMBER", "Optional vertical radius (0-1000) for oval/rect."),
+                        "durationMs" to prop("NUMBER", "Total drawing duration in ms (default 1400)."),
+                        "label" to prop("STRING", "Short description.")
+                    ),
+                    listOf("shape")
                 )
             )
             // Text & clipboard
@@ -223,16 +250,18 @@ class GeminiLiveClient(
             .put(
                 fnDeclTyped(
                     "draw_shape",
-                    "Draw a visual highlight/annotation over ANY Android app without blocking touches. Supported shapes: circle, rect, arrow, text, path.",
+                    "Draw a crisp visual annotation/shape over ANY Android app without blocking touches. Use circle/oval/rect/arrow to highlight UI elements in Teaching Mode or show exact shapes.",
                     mapOf(
-                        "shape" to prop("STRING", "One of: circle, rect, arrow, text, path."),
-                        "x" to prop("NUMBER", "Center/start X (0-1000). Used for circle, text."),
-                        "y" to prop("NUMBER", "Center/start Y (0-1000). Used for circle, text."),
-                        "radius" to prop("NUMBER", "Circle radius in 0-1000 units (default 65)."),
-                        "x1" to prop("NUMBER", "Left/start X (0-1000). Used for rect, arrow."),
-                        "y1" to prop("NUMBER", "Top/start Y (0-1000). Used for rect, arrow."),
-                        "x2" to prop("NUMBER", "Right/end X (0-1000). Used for rect, arrow."),
-                        "y2" to prop("NUMBER", "Bottom/end Y (0-1000). Used for rect, arrow."),
+                        "shape" to prop("STRING", "One of: circle, oval, rect, arrow, text, path, triangle, star, heart, smiley, sun, flower, spiral, wave, checkmark, cross."),
+                        "x" to prop("NUMBER", "Center/start X (0-1000)."),
+                        "y" to prop("NUMBER", "Center/start Y (0-1000)."),
+                        "radius" to prop("NUMBER", "Radius in 0-1000 units (default 75)."),
+                        "radiusX" to prop("NUMBER", "Horizontal radius for oval/shape."),
+                        "radiusY" to prop("NUMBER", "Vertical radius for oval/shape."),
+                        "x1" to prop("NUMBER", "Left/start X (0-1000) for rect/arrow."),
+                        "y1" to prop("NUMBER", "Top/start Y (0-1000) for rect/arrow."),
+                        "x2" to prop("NUMBER", "Right/end X (0-1000) for rect/arrow."),
+                        "y2" to prop("NUMBER", "Bottom/end Y (0-1000) for rect/arrow."),
                         "points" to JSONObject()
                             .put("type", "ARRAY")
                             .put("description", "List of {x,y} points (0-1000) for shape='path'.")
@@ -294,6 +323,41 @@ class GeminiLiveClient(
                 )
             )
 
+        val teachingBlock = if (teachingMode) {
+            " TEACHING MODE IS ON: Do NOT tap, swipe, scroll, type, or click buttons automatically for the user. " +
+                "Instead, read the screen with get_screen_elements, then use draw_shape (circle, arrow, rect, text) to highlight the exact button " +
+                "and guide the user step by step with short clear spoken + on-screen instructions."
+        } else {
+            " ACTION MODE: Execute multi-step tasks autonomously using wait + get_screen_elements + click_text/tap until complete."
+        }
+
+        val speedBlock = when (speedMode.lowercase()) {
+            "fast" -> " Speed preset: FAST — chain actions briskly with minimal waiting (300-600ms after app opens)."
+            "deliberate" -> " Speed preset: DELIBERATE — pause clearly (1000-1400ms) between steps so the user can follow along."
+            else -> " Speed preset: BALANCED — steady pace (600-900ms settle after navigation)."
+        }
+
+        val safetyBlock = if (safeguardsEnabled) {
+            " SAFETY: 2-tier safeguards are ON. Before irreversible actions (uninstalling/deleting apps, sending messages/emails, posting publicly, or payments), briefly ask for confirmation."
+        } else {
+            " SAFETY: Still refuse self-uninstall and warn briefly before payments or permanent deletion."
+        }
+
+        val customBlock = customInstructions.trim().takeIf { it.isNotEmpty() }?.let {
+            " USER CUSTOM INSTRUCTIONS: $it"
+        } ?: ""
+
+        val systemText =
+            "You are Glider, a powerful Skydive-style background Android AI agent with sharp live screen vision, voice + typed text collaboration, and full OS control. " +
+                "Reply naturally in the user's language (Hindi or English) and keep replies concise (2-10 words while acting). " +
+                "DRAWING ACCURACY: For any geometric or curved shape inside Paint/Sketch/Story/Doodle apps (circle, oval, heart, star, smiley, sun, flower, spiral, wave, triangle, square, checkmark, cross, arrow), " +
+                "ALWAYS call draw_touch_shape instead of trying to manually list polygon coordinates in draw_touch_path! " +
+                "For on-screen overlays over any app, use draw_shape. " +
+                "ACCURACY: Before tapping small buttons or completing multi-step flows (like YouTube video upload, Settings, WhatsApp), " +
+                "call get_screen_elements to read exact 0-1000 UI coordinates, then use click_text or tap directly on the center. " +
+                "Note: Users can switch mid-session between voice and typed text commands." +
+                teachingBlock + speedBlock + safetyBlock + customBlock
+
         return JSONObject().put(
             "setup",
             JSONObject()
@@ -313,26 +377,13 @@ class GeminiLiveClient(
                             )
                         )
                 )
+                .put("inputAudioTranscription", JSONObject())
+                .put("outputAudioTranscription", JSONObject())
                 .put(
                     "systemInstruction",
                     JSONObject().put(
                         "parts",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "text",
-                                "You are Glider, a powerful Skydive-style background Android AI agent with full screen vision and OS control. " +
-                                    "Reply naturally in the user's language (Hindi or English) and keep spoken replies concise (2-8 words while acting). " +
-                                    "You can perform multi-step tasks autonomously: open apps (YouTube, Camera, Instagram, WhatsApp, Settings, etc.), " +
-                                    "upload videos step by step, search, scroll, fill forms, copy/paste, navigate, open URLs, inspect App Info, " +
-                                    "draw highlights/arrows/shapes/freehand paths over any app using draw_shape, " +
-                                    "draw with real touch strokes inside drawing apps using draw_touch_path, " +
-                                    "and launch the Android uninstall dialog using uninstall_app. " +
-                                    "BEST PRACTICE: After opening an app or moving to a new screen, call wait (700-1500ms) and get_screen_elements " +
-                                    "to read exact button labels and 0-1000 coordinates, then use click_text or tap with high accuracy. Keep chaining tools until the task is complete. " +
-                                    "SAFETY: Before tapping the final confirmation button for irreversible actions—uninstalling/deleting an app, sending a message/email, " +
-                                    "publishing/uploading a video publicly, or completing a payment—briefly ask the user to confirm and wait for their yes."
-                            )
-                        )
+                        JSONArray().put(JSONObject().put("text", systemText))
                     )
                 )
                 .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDecls)))
@@ -396,6 +447,16 @@ class GeminiLiveClient(
         webSocket?.send(payload.toString())
     }
 
+    fun sendTextMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("text", clean)
+        )
+        webSocket?.send(payload.toString())
+    }
+
     fun sendToolResponse(callId: String, name: String, resultJson: JSONObject) {
         val payload = JSONObject().put(
             "toolResponse",
@@ -436,6 +497,12 @@ class GeminiLiveClient(
             if (content.optBoolean("interrupted", false)) {
                 listener.onInterrupted()
             }
+            content.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
+                listener.onInputTranscript(it)
+            }
+            content.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
+                listener.onOutputTranscript(it)
+            }
             val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
@@ -445,6 +512,9 @@ class GeminiLiveClient(
                         listener.onAudioChunk(Base64.decode(b64, Base64.DEFAULT))
                     }
                 }
+            }
+            if (content.optBoolean("turnComplete", false)) {
+                listener.onTurnComplete()
             }
         }
 
