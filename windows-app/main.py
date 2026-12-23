@@ -378,7 +378,7 @@ class GliderMainWindow(QMainWindow):
         self._chk_speak.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_speak)
 
-        self._chk_screen = QCheckBox("Live screen vision (RAM-only 960px stream)")
+        self._chk_screen = QCheckBox("Live screen vision (adaptive up to native res, RAM-only)")
         self._chk_screen.setChecked(bool(self._settings.get("share_screen", True)))
         self._chk_screen.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_screen)
@@ -392,6 +392,30 @@ class GliderMainWindow(QMainWindow):
         self._chk_think.setChecked(bool(self._settings.get("thinking_mode", False)))
         self._chk_think.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_think)
+
+        res_lbl = QLabel("Screen resolution (adapts automatically to network speed)")
+        res_lbl.setObjectName("fieldLabel")
+        pref_l.addWidget(res_lbl)
+
+        res_row = QHBoxLayout()
+        res_row.setSpacing(6)
+        self._stream_group = QButtonGroup(self)
+        self._stream_group.setExclusive(True)
+        current_stream = str(self._settings.get("stream_mode", "auto")).lower()
+        self._stream_buttons: dict[str, QPushButton] = {}
+        for key, label in (("auto", "Auto (Max)"), ("native", "Native"), ("1280", "1280p"), ("960", "960p")):
+            btn = QPushButton(label)
+            btn.setObjectName("segBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setChecked(key == current_stream)
+            btn.clicked.connect(lambda _checked, k=key: self._set_stream_mode(k))
+            self._stream_group.addButton(btn)
+            self._stream_buttons[key] = btn
+            res_row.addWidget(btn)
+        if not any(b.isChecked() for b in self._stream_buttons.values()):
+            self._stream_buttons["auto"].setChecked(True)
+        pref_l.addLayout(res_row)
 
         speed_lbl = QLabel("Cursor & action speed")
         speed_lbl.setObjectName("fieldLabel")
@@ -560,6 +584,19 @@ class GliderMainWindow(QMainWindow):
         root_layout.addWidget(scroll)
         self.setCentralWidget(root)
 
+    def _current_stream_mode(self) -> str:
+        for k, btn in self._stream_buttons.items():
+            if btn.isChecked():
+                return k
+        return "auto"
+
+    def _set_stream_mode(self, mode: str) -> None:
+        self._settings["stream_mode"] = mode
+        save_settings(self._settings)
+        if self._agent:
+            self._agent.stream_mode = mode
+            self._agent._quality.mode = mode
+
     def _current_speed(self) -> str:
         for k, btn in self._speed_buttons.items():
             if btn.isChecked():
@@ -577,6 +614,7 @@ class GliderMainWindow(QMainWindow):
         self._settings["share_screen"] = self._chk_screen.isChecked()
         self._settings["teaching_mode"] = self._chk_teach.isChecked()
         self._settings["thinking_mode"] = self._chk_think.isChecked()
+        self._settings["stream_mode"] = self._current_stream_mode()
         self._settings["speed_mode"] = self._current_speed()
         save_settings(self._settings)
 
@@ -692,6 +730,7 @@ class GliderMainWindow(QMainWindow):
             share_screen=self._chk_screen.isChecked(),
             teaching_mode=self._chk_teach.isChecked(),
             thinking_mode=self._chk_think.isChecked(),
+            stream_mode=self._current_stream_mode(),
             speed_mode=self._current_speed(),
             voice_name=str(self._settings.get("voice_name", "Puck")),
             custom_instructions=str(self._settings.get("custom_instructions", "")),
@@ -720,8 +759,9 @@ class GliderMainWindow(QMainWindow):
     def _update_stats(self, data: dict) -> None:
         admin_txt = "Yes" if is_admin() else "No"
         teach = " | TEACHING ON" if data.get("teaching") else ""
+        res = data.get("res", "Auto")
         self._stats_label.setText(
-            f"Model: {data.get('model', '—')}  |  Frames: {data.get('frames', 0)}  |  "
+            f"Model: {data.get('model', '—')}  |  Res: {res}  |  Frames: {data.get('frames', 0)}  |  "
             f"Actions: {data.get('tools', 0)}  |  Admin: {admin_txt}{teach}"
         )
 

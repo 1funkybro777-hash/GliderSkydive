@@ -46,7 +46,7 @@ jobs:
 
       - name: Smoke-test Win32 structs & module imports
         run: |
-          python -c "import ctypes, desktop_actions as da, key_store, live_agent, overlay, shape_math, sketch_planner; assert ctypes.sizeof(da._INPUT) == 40; assert ctypes.sizeof(da._MOUSEINPUT) == 32; assert ctypes.sizeof(da._KEYBDINPUT) == 24; p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', ''); assert 'thinkingConfig' not in p['setup']['generationConfig']; assert all(d['behavior'] == 'BLOCKING' for d in p['setup']['tools'][0]['functionDeclarations']); print('Windows smoke test OK:', live_agent.PRIMARY_MODEL)"
+          python -c "import ctypes, desktop_actions as da, key_store, live_agent, overlay, shape_math, sketch_planner, vision_grounder; assert ctypes.sizeof(da._INPUT) == 40; assert ctypes.sizeof(da._MOUSEINPUT) == 32; assert ctypes.sizeof(da._KEYBDINPUT) == 24; p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', ''); assert 'thinkingConfig' not in p['setup']['generationConfig']; decls = p['setup']['tools'][0]['functionDeclarations']; assert all(d['behavior'] == 'BLOCKING' for d in decls); assert any(d['name'] == 'click_target' for d in decls); q = live_agent._AdaptiveStreamQuality('auto'); assert q.current_params(1920)[1] >= 1600; print('Windows smoke test OK:', live_agent.PRIMARY_MODEL, q.current_params(1920))"
 
       - name: Build Glider.exe with PyInstaller
         run: |

@@ -14,7 +14,7 @@ import requests
 
 from shape_math import Stroke
 
-MODELS = ("gemini-3.5-flash-lite", "gemini-helium")
+MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-helium")
 
 
 def generate_complex_strokes(

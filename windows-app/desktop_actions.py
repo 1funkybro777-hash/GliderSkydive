@@ -447,8 +447,8 @@ class DesktopActions:
             return 1
         return 0
 
-    def capture_jpeg(self, target_width: int = 960, quality: int = 70) -> bytes:
-        """Captures the primary monitor strictly in RAM (mss + ImageGrab fallback)."""
+    def capture_image(self) -> Image.Image:
+        """Captures the primary monitor at full native physical resolution strictly in RAM."""
         img: Optional[Image.Image] = None
         last_err: Optional[Exception] = None
 
@@ -471,12 +471,22 @@ class DesktopActions:
             except Exception as exc:
                 raise RuntimeError(f"screen_capture_failed: mss={last_err}; ImageGrab={exc}") from exc
 
-        if img.width > target_width:
+        return img
+
+    def capture_jpeg(self, target_width: int = 0, quality: int = 86) -> bytes:
+        """
+        Captures the primary monitor strictly in RAM (zero disk retention).
+        target_width <= 0 (or >= screen_w) sends full native resolution with zero downscaling.
+        Uses LANCZOS resampling and 4:4:4 chroma subsampling for crisp small UI icons & text.
+        """
+        img = self.capture_image()
+        if target_width > 0 and img.width > target_width:
             ratio = target_width / float(img.width)
             new_h = max(1, int(img.height * ratio))
-            img = img.resize((target_width, new_h), Image.Resampling.BILINEAR)
+            img = img.resize((target_width, new_h), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        subsampling = 0 if quality >= 82 else 2
+        img.save(buf, format="JPEG", quality=int(max(40, min(95, quality))), subsampling=subsampling, optimize=False)
         return buf.getvalue()
 
     def get_active_window_title(self) -> str:
@@ -567,21 +577,35 @@ class DesktopActions:
             return "Windows blocked input (SendInput returned 0). Target window may require Admin — try right-clicking Glider.exe -> Run as administrator."
         return "Windows blocked input (SendInput returned 0)."
 
-    def click(self, nx: float, ny: float, button: str = "left") -> Tuple[int, int]:
-        px, py = self.norm_to_px(nx, ny)
-        moved = self._smooth_move_px(px, py, self.move_duration_s())
+    def click_px(self, px: int, py: int, button: str = "left", double_click: bool = False) -> Tuple[int, int]:
+        ix = max(0, min(self.screen_w - 1, int(px)))
+        iy = max(0, min(self.screen_h - 1, int(py)))
+        moved = self._smooth_move_px(ix, iy, self.move_duration_s())
         if not moved:
             raise RuntimeError(self._uipi_hint())
-        time.sleep(0.02)
+        time.sleep(0.025)
         if IS_WINDOWS:
             s1 = self._mouse_button(button, True)
             time.sleep(0.03)
             s2 = self._mouse_button(button, False)
             if s1 == 0 or s2 == 0:
                 raise RuntimeError(self._uipi_hint())
+            if double_click:
+                time.sleep(0.06)
+                self._mouse_button(button, True)
+                time.sleep(0.02)
+                self._mouse_button(button, False)
         elif pyautogui is not None:
-            pyautogui.click(px, py, button=button if button in ("left", "right", "middle") else "left")
-        return px, py
+            btn = button if button in ("left", "right", "middle") else "left"
+            if double_click:
+                pyautogui.doubleClick(ix, iy, button=btn)
+            else:
+                pyautogui.click(ix, iy, button=btn)
+        return ix, iy
+
+    def click(self, nx: float, ny: float, button: str = "left") -> Tuple[int, int]:
+        px, py = self.norm_to_px(nx, ny)
+        return self.click_px(px, py, button=button, double_click=False)
 
     def double_click(self, nx: float, ny: float) -> Tuple[int, int]:
         px, py = self.click(nx, ny, "left")

@@ -19,7 +19,7 @@ import queue
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import sounddevice as sd
@@ -30,6 +30,7 @@ from desktop_actions import DesktopActions, is_admin, is_kill_hotkey_pressed
 from key_store import _config_dir
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
+from vision_grounder import detect_canvas_bounds, locate_target
 
 PRIMARY_MODEL = "models/gemini-4-live"
 FALLBACK_MODEL = "models/gemini-live-1"
@@ -39,6 +40,65 @@ WS_ENDPOINT = (
 )
 
 LOG_PATH = _config_dir() / "glider.log"
+
+# (tier_name, target_width (0=full native up to 2560px), jpeg_quality, min_gap_s)
+STREAM_TIERS = (
+    ("LOW", 960, 62, 1.55),
+    ("BALANCED", 1280, 76, 1.15),
+    ("HIGH", 1600, 84, 0.95),
+    ("ULTRA", 0, 88, 0.85),
+)
+
+
+class _AdaptiveStreamQuality:
+    """Dynamically scales screen capture resolution up to native monitor res based on real upload speed."""
+
+    def __init__(self, mode: str = "auto") -> None:
+        self.mode = (mode or "auto").lower()
+        # Start optimistic at HIGH (1600px q84) and ramp right up to ULTRA (native) on fast links.
+        self._tier_idx = 2
+        self._ewma_ms = 120.0
+        self._fast_streak = 0
+        self._slow_streak = 0
+
+    def current_params(self, screen_w: int) -> Tuple[str, int, int, float]:
+        if self.mode == "native":
+            return "NATIVE", min(screen_w, 2560), 90, 0.85
+        if self.mode == "1280":
+            return "1280p", min(screen_w, 1280), 80, 1.0
+        if self.mode == "960":
+            return "960p", min(screen_w, 960), 68, 1.3
+        name, width, quality, gap = STREAM_TIERS[self._tier_idx]
+        eff_w = min(screen_w, 2560) if width <= 0 else min(screen_w, width)
+        return name, eff_w, quality, gap
+
+    def record_upload(self, num_bytes: int, elapsed_s: float) -> Optional[str]:
+        if self.mode != "auto":
+            return None
+        ms = max(1.0, elapsed_s * 1000.0)
+        self._ewma_ms = self._ewma_ms * 0.6 + ms * 0.4
+        kb_per_s = (num_bytes / 1024.0) / max(0.01, elapsed_s)
+        old_idx = self._tier_idx
+
+        if ms > 550.0 or (kb_per_s < 180.0 and num_bytes > 40_000):
+            self._slow_streak += 1
+            self._fast_streak = 0
+            if self._slow_streak >= 1 and self._tier_idx > 0:
+                self._tier_idx -= 1
+                self._slow_streak = 0
+        elif ms < 220.0 or kb_per_s > 650.0:
+            self._fast_streak += 1
+            self._slow_streak = 0
+            if self._fast_streak >= 2 and self._tier_idx < len(STREAM_TIERS) - 1:
+                self._tier_idx += 1
+                self._fast_streak = 0
+        else:
+            self._fast_streak = 0
+            self._slow_streak = 0
+
+        if self._tier_idx != old_idx:
+            return STREAM_TIERS[self._tier_idx][0]
+        return None
 
 
 def write_log(line: str) -> str:
@@ -93,8 +153,19 @@ def build_setup_payload(
 
     tools = [
         _fn(
+            "click_target",
+            "HIGH-ACCURACY CLICK (PREFERRED!). Uses full native-resolution 2-pass vision grounding + automatic zoom crop to click the exact center of ANY button, icon, menu row, video, or text box (e.g. 'YouTube Settings gear icon', 'Quality menu row', '1080p option', 'Search bar', 'First video'). ALWAYS prefer this over raw click(x, y) coordinates!",
+            {
+                "description": _prop("STRING", "Precise visual description of what to click"),
+                "button": _prop("STRING", "left, right, or middle (default left)"),
+                "doubleClick": _prop("BOOLEAN", "True for double-click (default false)"),
+            },
+            ["description"],
+            enable_thinking,
+        ),
+        _fn(
             "click",
-            "Click desktop at normalized 0-1000 coordinates.",
+            "Fallback raw click at normalized 0-1000 coordinates (only when clicking empty space like a video player center to reveal controls).",
             {
                 "x": _prop("NUMBER", "X 0-1000"),
                 "y": _prop("NUMBER", "Y 0-1000"),
@@ -195,12 +266,12 @@ def build_setup_payload(
         ),
         _fn(
             "draw_mouse",
-            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch, or raw points.",
+            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Automatically detects and fits inside the white canvas bounds! Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch.",
             {
                 "shape": _prop("STRING", "Template name or custom drawing description"),
-                "x": _prop("NUMBER", "Center X 0-1000 (default 500)"),
-                "y": _prop("NUMBER", "Center Y 0-1000 (default 500)"),
-                "radius": _prop("NUMBER", "Radius 0-1000 (default 220)"),
+                "x": _prop("NUMBER", "Optional center X 0-1000 (omit to auto-center inside detected canvas)"),
+                "y": _prop("NUMBER", "Optional center Y 0-1000 (omit to auto-center inside detected canvas)"),
+                "radius": _prop("NUMBER", "Optional radius 0-1000"),
                 "points": {"type": "ARRAY", "items": point_item, "description": "Optional raw freehand points"},
             },
             [],
@@ -216,11 +287,13 @@ def build_setup_payload(
         )
     else:
         mode_block = (
-            " FULL AUTONOMOUS MODE (Skydive-style):\n"
+            " FULL AUTONOMOUS MODE (Skydive-style, PINPOINT ACCURACY):\n"
+            "- NEVER guess raw click(x,y) coordinates for buttons, icons, menu items, videos, or text fields! ALWAYS call click_target(description='...') — it uses full native-res vision grounding + 3x zoom crop.\n"
             "- NEVER stop after just opening an app! Keep chaining tools until the ENTIRE user request is visibly finished.\n"
-            "- For YouTube videos: call open_url('https://www.youtube.com/results?search_query=...') directly, then look at the live screen and click the first matching video!\n"
-            "- For complex or geometric drawings inside Paint/Whiteboard, ALWAYS call draw_mouse with the shape name/description (never manually guess polygon points).\n"
-            "- For Windows app uninstall, call open_app('installed apps') to open Windows Installed Apps settings."
+            "- For YouTube video resolution/quality: (1) if player controls are hidden, move_mouse to center of video first; (2) click_target('YouTube video player Settings gear icon at bottom right'); (3) click_target('Quality menu item'); (4) click_target('1080p' or highest available resolution).\n"
+            "- For YouTube search: call open_url('https://www.youtube.com/results?search_query=...') directly, then call click_target('first matching video title or thumbnail').\n"
+            "- For drawings in Paint/Whiteboard: ALWAYS call draw_mouse(shape='...') without guessing points or coordinates — Glider automatically finds the blank canvas bounds and draws cleanly inside it.\n"
+            "- For Windows app uninstall, call open_app('installed apps')."
         )
 
     pace = {"fast": "FAST", "deliberate": "DELIBERATE"}.get(speed_mode.lower(), "BALANCED")
@@ -270,6 +343,7 @@ class GliderLiveAgent(QObject):
         share_screen: bool = True,
         teaching_mode: bool = False,
         thinking_mode: bool = False,
+        stream_mode: str = "auto",
         speed_mode: str = "balanced",
         voice_name: str = "Puck",
         custom_instructions: str = "",
@@ -280,11 +354,14 @@ class GliderLiveAgent(QObject):
         self.share_screen = share_screen
         self.teaching_mode = teaching_mode
         self.thinking_mode = thinking_mode
+        self.stream_mode = (stream_mode or "auto").lower()
         self.speed_mode = speed_mode
         self.voice_name = voice_name
         self.custom_instructions = custom_instructions
 
         self.actions = DesktopActions(speed_mode=speed_mode)
+        self._quality = _AdaptiveStreamQuality(self.stream_mode)
+        self._last_res_label = "Auto"
         self._stop_event = threading.Event()
         self._force_frame = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -308,6 +385,7 @@ class GliderLiveAgent(QObject):
             "frames": self._frames_sent,
             "tools": self._tools_called,
             "teaching": self.teaching_mode,
+            "res": self._last_res_label,
         })
 
     @property
@@ -490,18 +568,11 @@ class GliderLiveAgent(QObject):
                     # Push an immediate fresh frame before returning the BLOCKING toolResponse
                     # so the model sees the newly opened app/page right away and chains step 2.
                     if self.share_screen and name in (
-                        "click", "double_click", "drag", "scroll",
+                        "click_target", "click", "double_click", "drag", "scroll",
                         "type_text", "hotkey", "open_app", "open_url", "focus_window",
                     ):
                         try:
-                            jpeg = await asyncio.to_thread(self.actions.capture_jpeg, 960, 70)
-                            await self._send_json(ws, {
-                                "realtimeInput": {
-                                    "video": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}
-                                }
-                            })
-                            self._frames_sent += 1
-                            self._emit_stats()
+                            await self._send_screen_frame(ws)
                         except Exception:
                             pass
                     # Omit `scheduling` so this works in both BLOCKING and Thinking modes.
@@ -510,6 +581,29 @@ class GliderLiveAgent(QObject):
                             "functionResponses": [{"id": cid, "name": name, "response": result}]
                         }
                     })
+
+    async def _send_screen_frame(self, ws) -> Tuple[int, str]:
+        tier, eff_w, quality, _gap = self._quality.current_params(self.actions.screen_w)
+        target_w = 0 if eff_w >= self.actions.screen_w else eff_w
+        jpeg = await asyncio.to_thread(self.actions.capture_jpeg, target_w, quality)
+        t0 = time.monotonic()
+        await self._send_json(ws, {
+            "realtimeInput": {
+                "video": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}
+            }
+        })
+        elapsed = time.monotonic() - t0
+        switched = self._quality.record_upload(len(jpeg), elapsed)
+        tier_after, eff_w_after, q_after, _ = self._quality.current_params(self.actions.screen_w)
+        self._last_res_label = f"{eff_w_after}px q{q_after} ({tier_after})"
+        self._frames_sent += 1
+        if switched:
+            self._log(f"Stream quality adapted -> {self._last_res_label} ({len(jpeg)//1024} KB in {int(elapsed*1000)} ms)")
+        if self._frames_sent == 1:
+            self._log(f"First screen frame sent: {self._last_res_label} ({len(jpeg)//1024} KB in {int(elapsed*1000)} ms)")
+        if self._frames_sent == 1 or self._frames_sent % 3 == 0 or switched:
+            self._emit_stats()
+        return len(jpeg), tier
 
     async def _text_sender_loop(self, ws) -> None:
         while not self._stop_event.is_set():
@@ -525,23 +619,14 @@ class GliderLiveAgent(QObject):
         last_sent = 0.0
         while not self._stop_event.is_set():
             now = time.monotonic()
-            min_gap = 0.25 if self._force_frame.is_set() else 0.95
+            _tier, _w, _q, adaptive_gap = self._quality.current_params(self.actions.screen_w)
+            min_gap = 0.25 if self._force_frame.is_set() else adaptive_gap
             if now - last_sent >= min_gap:
                 self._force_frame.clear()
                 last_sent = now
                 try:
-                    jpeg = await asyncio.to_thread(self.actions.capture_jpeg, 960, 70)
-                    await self._send_json(ws, {
-                        "realtimeInput": {
-                            "video": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}
-                        }
-                    })
+                    await self._send_screen_frame(ws)
                     self._capture_fail_streak = 0
-                    self._frames_sent += 1
-                    if self._frames_sent == 1 or self._frames_sent % 5 == 0:
-                        self._emit_stats()
-                    if self._frames_sent == 1:
-                        self._log(f"First screen frame sent ({len(jpeg)//1024} KB)")
                 except Exception as exc:
                     self._capture_fail_streak += 1
                     if self._capture_fail_streak in (1, 5):
@@ -616,6 +701,27 @@ class GliderLiveAgent(QObject):
             return {"blocked": "teaching_mode", "hint": "Use draw_overlay to guide the user instead of clicking."}
 
         try:
+            if name == "click_target":
+                desc = str(args.get("description", "")).strip()
+                btn = str(args.get("button", "left"))
+                dbl = bool(args.get("doubleClick", False))
+                self.bubble_changed.emit(f"Finding {desc[:18]}")
+                full_img = self.actions.capture_image()
+                px, py, label, err = locate_target(self.api_key, full_img, desc)
+                if err or px is None or py is None:
+                    self._log(f"GROUND MISS: {desc[:60]} -> {err}")
+                    return {"error": err or "target_not_found"}
+                self._log(f"GROUND HIT: '{label}' -> ({px},{py}) on {self.actions.screen_w}x{self.actions.screen_h}")
+                self.actions.click_px(px, py, button=btn, double_click=dbl)
+                self.cursor_moved.emit(px, py, label[:28])
+                self._force_frame.set()
+                return {
+                    "status": "clicked",
+                    "target": label,
+                    "px": px,
+                    "py": py,
+                    "activeWindow": self.actions.get_active_window_title(),
+                }
             if name == "click":
                 px, py = self.actions.click(args.get("x", 500), args.get("y", 500), str(args.get("button", "left")))
                 self.cursor_moved.emit(px, py, str(args.get("label", "Click")))
@@ -690,11 +796,28 @@ class GliderLiveAgent(QObject):
             done = self.actions.draw_strokes([pts], is_cancelled=self._stop_event.is_set)
             return {"status": "drawn_path", "strokes": done}
 
-        nx = float(args.get("x", 500))
-        ny = float(args.get("y", 500))
-        rad = float(args.get("radius", 220))
-        cx, cy = self.actions.norm_to_px(nx, ny)
-        r = max(24.0, (max(20.0, min(460.0, rad)) / 1000.0) * min(self.actions.screen_w, self.actions.screen_h))
+        bounds = None
+        if "x" not in args and "y" not in args:
+            try:
+                bounds = detect_canvas_bounds(self.api_key, self.actions.capture_image())
+            except Exception:
+                bounds = None
+
+        if bounds is not None:
+            left, top, right, bottom = bounds
+            cx = (left + right) * 0.5
+            cy = (top + bottom) * 0.5
+            r = max(36.0, min(right - left, bottom - top) * 0.36)
+            nx = (cx / max(1, self.actions.screen_w - 1)) * 1000.0
+            ny = (cy / max(1, self.actions.screen_h - 1)) * 1000.0
+            rad = (r / max(1, min(self.actions.screen_w, self.actions.screen_h))) * 1000.0
+            self._log(f"CANVAS DETECTED: ({left},{top})-({right},{bottom})")
+        else:
+            nx = float(args.get("x", 500))
+            ny = float(args.get("y", 520))
+            rad = float(args.get("radius", 210))
+            cx, cy = self.actions.norm_to_px(nx, ny)
+            r = max(24.0, (max(20.0, min(460.0, rad)) / 1000.0) * min(self.actions.screen_w, self.actions.screen_h))
 
         self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
         built_in = self.actions.draw_built_in_or_check(raw_shape, nx, ny, rad)
@@ -707,6 +830,14 @@ class GliderLiveAgent(QObject):
                 return {"error": err or "sketch_failed"}
             source = "ai_vector"
 
+        if bounds is not None:
+            pad = 16.0
+            bl, bt, br, bb = bounds[0] + pad, bounds[1] + pad, bounds[2] - pad, bounds[3] - pad
+            strokes = [
+                [(max(bl, min(br, px)), max(bt, min(bb, py))) for (px, py) in s]
+                for s in strokes
+            ]
+
         done = self.actions.draw_strokes(
             strokes,
             step_sleep_s=0.006,
@@ -714,7 +845,7 @@ class GliderLiveAgent(QObject):
             is_cancelled=self._stop_event.is_set,
         )
         self._force_frame.set()
-        return {"status": "drawn", "source": source, "strokesCompleted": done}
+        return {"status": "drawn", "source": source, "strokesCompleted": done, "canvasFound": bounds is not None}
 
     def _handle_draw_overlay(self, args: Dict[str, Any]) -> bool:
         kind = str(args.get("shape", "")).strip().lower()
