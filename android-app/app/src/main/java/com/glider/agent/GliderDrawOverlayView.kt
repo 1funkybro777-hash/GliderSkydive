@@ -124,6 +124,23 @@ class GliderDrawOverlayView(context: Context) : View(context) {
         postInvalidate()
     }
 
+    fun restyleAll(newColor: Int) {
+        synchronized(shapes) {
+            for (i in shapes.indices) {
+                shapes[i] = when (val s = shapes[i]) {
+                    is Shape.Circle -> s.copy(color = newColor)
+                    is Shape.Oval -> s.copy(color = newColor)
+                    is Shape.Rect -> s.copy(color = newColor)
+                    is Shape.Arrow -> s.copy(color = newColor)
+                    is Shape.FreePath -> s.copy(color = newColor)
+                    is Shape.MultiStroke -> s.copy(color = newColor)
+                    is Shape.Callout -> s.copy(color = newColor)
+                }
+            }
+        }
+        postInvalidate()
+    }
+
     private fun buildSmoothPath(points: List<PointF>): Path {
         val path = Path()
         if (points.isEmpty()) return path

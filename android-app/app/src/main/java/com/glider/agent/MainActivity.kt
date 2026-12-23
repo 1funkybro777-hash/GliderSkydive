@@ -523,7 +523,7 @@ class MainActivity : AppCompatActivity() {
 
         // Subtle footer branding
         body.addView(TextView(this).apply {
-            text = "Powered by Gemini Live 1 · Native Thinking Mode"
+            text = "Powered by Gemini 4 Live · Fast Control"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#8A9AB0"))

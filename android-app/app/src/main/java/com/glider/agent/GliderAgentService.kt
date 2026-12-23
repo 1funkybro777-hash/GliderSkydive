@@ -53,6 +53,7 @@ class GliderAgentService : Service() {
         const val ACTION_START = "com.glider.agent.ACTION_START"
         const val ACTION_STOP = "com.glider.agent.ACTION_STOP"
         const val ACTION_SEND_TEXT = "com.glider.agent.ACTION_SEND_TEXT"
+        const val ACTION_TOGGLE_MUTE = "com.glider.agent.ACTION_TOGGLE_MUTE"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_SPEAK_REPLIES = "speak_replies"
@@ -68,6 +69,10 @@ class GliderAgentService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var micMuted: Boolean = false
             private set
     }
 
@@ -97,6 +102,10 @@ class GliderAgentService : Service() {
     private var lastFrameMs = 0L
     @Volatile
     private var forceNextFrame = false
+    @Volatile
+    private var latestJpegBytes: ByteArray? = null
+    @Volatile
+    private var adaptiveQuality = 74
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,6 +115,12 @@ class GliderAgentService : Service() {
                 stopEverything()
                 stopSelf()
             }
+            ACTION_TOGGLE_MUTE -> {
+                micMuted = !micMuted
+                overlay?.showBubble(if (micMuted) "Mic muted" else "Listening")
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (isRunning) nm.notify(NOTIF_ID, buildNotification())
+            }
             ACTION_SEND_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT_COMMAND)?.trim().orEmpty()
                 if (isRunning && text.isNotEmpty()) {
@@ -114,6 +129,7 @@ class GliderAgentService : Service() {
                 }
             }
             ACTION_START -> {
+                micMuted = false
                 speakReplies = intent.getBooleanExtra(EXTRA_SPEAK_REPLIES, true)
                 shareScreenImages = intent.getBooleanExtra(EXTRA_SHARE_SCREEN, true)
                 teachingMode = intent.getBooleanExtra(EXTRA_TEACHING_MODE, false)
@@ -135,27 +151,27 @@ class GliderAgentService : Service() {
     }
 
     private fun cursorDurationMs(): Long = when (speedMode.lowercase()) {
-        "fast" -> 100L
-        "deliberate" -> 460L
-        else -> 210L
+        "fast" -> 90L
+        "deliberate" -> 420L
+        else -> 180L
     }
 
     private fun defaultSwipeMs(): Long = when (speedMode.lowercase()) {
-        "fast" -> 190L
-        "deliberate" -> 600L
-        else -> 360L
+        "fast" -> 170L
+        "deliberate" -> 540L
+        else -> 310L
     }
 
     private fun settleMs(action: String): Long {
         val base = when (speedMode.lowercase()) {
-            "fast" -> 260L
-            "deliberate" -> 850L
-            else -> 480L
+            "fast" -> 160L
+            "deliberate" -> 600L
+            else -> 280L
         }
         return when (action) {
-            "open_app", "open_url", "uninstall" -> maxOf(950L, base + 450L)
-            "type_text", "tap_text", "tap" -> base
-            else -> maxOf(220L, base - 100L)
+            "open_app", "open_url", "uninstall" -> maxOf(320L, base + 120L)
+            "type_text", "tap_text", "tap_target", "tap" -> base
+            else -> maxOf(140L, base - 80L)
         }
     }
 
@@ -294,9 +310,23 @@ class GliderAgentService : Service() {
         return list
     }
 
-    private fun attachFreshScreen(acc: GliderAccessibilityService, response: JSONObject, action: String) {
+    private fun attachFreshScreen(
+        acc: GliderAccessibilityService,
+        response: JSONObject,
+        action: String,
+        prevPkg: String = "",
+    ) {
         forceNextFrame = true
-        try { Thread.sleep(settleMs(action)) } catch (_: InterruptedException) {}
+        val waitMs = settleMs(action)
+        if (action in setOf("open_app", "open_url", "uninstall") && prevPkg.isNotEmpty()) {
+            val deadline = System.currentTimeMillis() + 1100L
+            try { Thread.sleep(minOf(240L, waitMs)) } catch (_: InterruptedException) {}
+            while (System.currentTimeMillis() < deadline && acc.getCurrentPackage() == prevPkg) {
+                try { Thread.sleep(110L) } catch (_: InterruptedException) { break }
+            }
+        } else {
+            try { Thread.sleep(waitMs) } catch (_: InterruptedException) {}
+        }
         response.put("screen", acc.getScreenTree(screenW, screenH, maxNodes = 65))
     }
 
@@ -315,6 +345,14 @@ class GliderAgentService : Service() {
                 overlay?.clearDrawings()
                 overlay?.showBubble("Cleared")
                 geminiClient?.sendToolResponse(callId, name, response.put("status", "cleared"))
+                return
+            }
+            "restyle_drawings" -> {
+                val rawColor = args.optString("color", "#0088FF")
+                val parsed = GliderDrawOverlayView.parseColorOrDefault(rawColor)
+                overlay?.restyleDrawings(parsed)
+                overlay?.showBubble("Color: ${rawColor.take(12)}")
+                geminiClient?.sendToolResponse(callId, name, response.put("status", "restyled"))
                 return
             }
         }
@@ -353,6 +391,34 @@ class GliderAgentService : Service() {
                     val res = acc.clickByText(q)
                     response.put("result", res)
                     attachFreshScreen(acc, response, name)
+                }
+                "tap_target" -> {
+                    val desc = args.optString("description", "").trim()
+                    overlay?.showBubble("Find: ${desc.take(18)}")
+                    // 1) Instant 0ms Android Accessibility UI tree match first (exact pixels, zero API lag!)
+                    val quick = acc.clickByText(desc)
+                    if (quick.startsWith("clicked:") || quick.startsWith("tapped:")) {
+                        response.put("status", "ok").put("via", "accessibility").put("result", quick)
+                        attachFreshScreen(acc, response, name)
+                    } else {
+                        // 2) Fast single-pass vision fallback (thinkingBudget=0) for unlabeled icons
+                        val frame = latestJpegBytes
+                        val (hit, err) = if (frame != null && sketchClient != null) {
+                            sketchClient!!.locateTarget(frame, screenW, screenH, desc)
+                        } else {
+                            null to "no_screen_frame"
+                        }
+                        if (hit == null) {
+                            response.put("error", err ?: "target_not_found")
+                        } else {
+                            overlay?.moveCursor(hit.px.toInt(), hit.py.toInt(), hit.label)
+                            val ok = acc.tap(hit.px, hit.py)
+                            response.put("status", if (ok) "ok" else "gesture_failed")
+                                .put("via", "vision")
+                                .put("target", hit.label)
+                            attachFreshScreen(acc, response, name)
+                        }
+                    }
                 }
                 "type_text" -> {
                     val txt = args.optString("text", "")
@@ -396,17 +462,19 @@ class GliderAgentService : Service() {
                 }
                 "open_app" -> {
                     val appName = args.optString("appName", "")
+                    val prevPkg = acc.getCurrentPackage()
                     overlay?.showBubble("Open ${appName.take(20)}")
                     val ok = acc.openApp(appName)
                     response.put("status", if (ok) "opened" else "app_not_found")
-                    if (ok) attachFreshScreen(acc, response, name)
+                    if (ok) attachFreshScreen(acc, response, name, prevPkg)
                 }
                 "open_url" -> {
                     val url = args.optString("url", "")
+                    val prevPkg = acc.getCurrentPackage()
                     overlay?.showBubble("Opening link")
                     val ok = acc.openUrl(url)
                     response.put("status", if (ok) "opened" else "invalid_url")
-                    if (ok) attachFreshScreen(acc, response, name)
+                    if (ok) attachFreshScreen(acc, response, name, prevPkg)
                 }
                 "navigate" -> {
                     val action = args.optString("action", "").lowercase().trim()
@@ -429,11 +497,12 @@ class GliderAgentService : Service() {
                             if (ok) attachFreshScreen(acc, response, action)
                         }
                         "uninstall" -> {
+                            val prevPkg = acc.getCurrentPackage()
                             overlay?.showBubble("Uninstall ${appName.take(18)}")
                             val res = acc.uninstallApp(appName)
                             response.put("result", res)
                             if (res.startsWith("uninstall_dialog_opened:")) {
-                                attachFreshScreen(acc, response, action)
+                                attachFreshScreen(acc, response, action, prevPkg)
                             }
                         }
                         else -> response.put("error", "unknown_nav_action:$action")
@@ -565,8 +634,8 @@ class GliderAgentService : Service() {
         val projection = mpm.getMediaProjection(resultCode, data) ?: return
         mediaProjection = projection
 
-        // Fast & crisp 640px JPEG (quality 70): ~35% smaller payloads for snappy real-time perception
-        val scaledW = 640
+        // Lightweight & crisp 720px capture (RAM-only, adapts JPEG quality 56..80 to OkHttp queue backpressure).
+        val scaledW = 720
         val scaledH = (scaledW.toFloat() * screenH / screenW).toInt().coerceAtLeast(1)
         val reader = ImageReader.newInstance(scaledW, scaledH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -579,7 +648,22 @@ class GliderAgentService : Service() {
             val now = System.currentTimeMillis()
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
-                val minGap = if (forceNextFrame) 220L else 950L
+                val queued = geminiClient?.queueSizeBytes() ?: 0L
+                // Adapt JPEG quality and frame interval cleanly to mobile network speed.
+                when {
+                    queued > 96_000L -> {
+                        adaptiveQuality = 56
+                        return@setOnImageAvailableListener // skip stale frame while network catches up
+                    }
+                    queued > 32_000L -> adaptiveQuality = 64
+                    queued < 8_000L -> adaptiveQuality = minOf(80, adaptiveQuality + 2)
+                }
+                val baseGap = when {
+                    adaptiveQuality <= 60 -> 1350L
+                    adaptiveQuality <= 70 -> 1050L
+                    else -> 880L
+                }
+                val minGap = if (forceNextFrame) 190L else baseGap
                 if (now - lastFrameMs < minGap) return@setOnImageAvailableListener
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -598,8 +682,10 @@ class GliderAgentService : Service() {
                 bitmap.copyPixelsFromBuffer(buffer)
                 val cropped = Bitmap.createBitmap(bitmap, 0, 0, scaledW, scaledH)
                 val out = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, 70, out)
-                geminiClient?.sendScreenFrameJpeg(out.toByteArray())
+                cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality, out)
+                val bytes = out.toByteArray()
+                latestJpegBytes = bytes
+                geminiClient?.sendScreenFrameJpeg(bytes)
                 cropped.recycle()
                 bitmap.recycle()
             } catch (_: Throwable) {
@@ -655,7 +741,7 @@ class GliderAgentService : Service() {
             val buffer = ByteArray(3200)
             while (isRunning && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(buffer, 0, buffer.size)
-                if (read > 0) {
+                if (read > 0 && !micMuted) {
                     geminiClient?.sendPcmAudio16k(buffer.copyOf(read))
                 }
             }
@@ -691,7 +777,9 @@ class GliderAgentService : Service() {
 
     private fun stopEverything() {
         isRunning = false
+        micMuted = false
         forceNextFrame = false
+        latestJpegBytes = null
         sketchClient = null
         actionExecutor?.shutdownNow()
         actionExecutor = null
@@ -750,11 +838,21 @@ class GliderAgentService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE
         )
+        val muteIntent = Intent(this, GliderAgentService::class.java).apply {
+            action = ACTION_TOGGLE_MUTE
+        }
+        val mutePending = PendingIntent.getService(
+            this,
+            1,
+            muteIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Glider is active")
-            .setContentText("Gemini Live 1 · Autonomous Thinking")
+            .setContentText(if (micMuted) "Mic muted · Gemini 4 Live" else "Gemini 4 Live · Fast Control")
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_lock_silent_mode, if (micMuted) "Unmute" else "Mute", mutePending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build()
     }

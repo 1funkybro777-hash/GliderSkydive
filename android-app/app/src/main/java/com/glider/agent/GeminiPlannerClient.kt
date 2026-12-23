@@ -2,6 +2,7 @@ package com.glider.agent
 
 import android.graphics.PointF
 import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -12,29 +13,125 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * AI vector line-art sketch planner for arbitrary complex drawings not covered
- * by [GliderShapeMath]'s built-in parametric templates.
- *
- * Multi-step phone control & reasoning now run NATIVELY inside `models/gemini-live-1`
- * with `thinkingConfig.thinkingLevel = "LOW"` and `NON_BLOCKING` tools — eliminating
- * extra REST hops and keeping voice, video, and actions tightly synchronized.
+ * Lightweight, low-latency REST helper for Android:
+ * 1. [locateTarget]: fast single-pass bounding-box vision grounder (thinkingBudget=0)
+ *    used ONLY when an icon/button has no Accessibility text label (e.g. YouTube gear icon).
+ * 2. [generateComplexDrawingStrokes]: AI vector line-art generator for custom drawings
+ *    not covered by [GliderShapeMath]'s built-in parametric templates.
  */
 class GeminiPlannerClient(private val apiKey: String) {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    // Confirmed fast generateContent endpoints in Dec 2026
+    // Fast low-latency models with thinkingBudget=0 so mobile feels snappy (~0.4-0.8s).
     private val models = listOf("gemini-3.5-flash-lite", "gemini-helium")
+
+    data class GroundHit(val px: Float, val py: Float, val label: String)
+
+    /**
+     * Finds the exact pixel center (px, py) of a described unlabeled button/icon inside
+     * [jpegBytes] using a single fast REST vision pass (no extra slow thinking tokens).
+     */
+    fun locateTarget(
+        jpegBytes: ByteArray,
+        screenW: Int,
+        screenH: Int,
+        description: String,
+    ): Pair<GroundHit?, String?> {
+        val desc = description.trim()
+        if (desc.isEmpty()) return null to "empty_description"
+        if (jpegBytes.isEmpty()) return null to "no_screen_frame"
+
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val prompt =
+            "Locate the EXACT clickable UI element matching: \"$desc\".\n" +
+                "Return STRICT JSON ONLY:\n" +
+                "{\"found\":true,\"label\":\"short name\",\"box_2d\":[ymin,xmin,ymax,xmax]}\n" +
+                "with normalized 0..1000 coordinates tightly around ONLY that button/icon/row.\n" +
+                "If not visible, return {\"found\":false,\"label\":\"\",\"box_2d\":[]}."
+
+        val bodyJson = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", prompt))
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject()
+                                            .put("mimeType", "image/jpeg")
+                                            .put("data", b64)
+                                    )
+                                )
+                        )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.0)
+                    .put("responseMimeType", "application/json")
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            )
+            .toString()
+
+        val encodedKey = Uri.encode(apiKey.trim())
+        var lastError: String? = null
+
+        for (model in models) {
+            try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
+                val req = Request.Builder()
+                    .url(url)
+                    .post(bodyJson.toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        lastError = "$model HTTP ${resp.code}"
+                        Log.w("GliderGrounder", "$lastError: ${raw.take(120)}")
+                        return@use
+                    }
+                    val text = JSONObject(raw).optJSONArray("candidates")
+                        ?.optJSONObject(0)?.optJSONObject("content")
+                        ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
+                    val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                    val obj = JSONObject(cleaned)
+                    if (!obj.optBoolean("found", false)) {
+                        return null to "target_not_found:$desc"
+                    }
+                    val box = obj.optJSONArray("box_2d") ?: return@use
+                    if (box.length() != 4) return@use
+                    val y1 = box.optDouble(0).coerceIn(0.0, 1000.0)
+                    val x1 = box.optDouble(1).coerceIn(0.0, 1000.0)
+                    val y2 = box.optDouble(2).coerceIn(0.0, 1000.0)
+                    val x2 = box.optDouble(3).coerceIn(0.0, 1000.0)
+                    if (x2 <= x1 || y2 <= y1) return@use
+                    val px = (((x1 + x2) * 0.5) / 1000.0 * screenW).toFloat()
+                    val py = (((y1 + y2) * 0.5) / 1000.0 * screenH).toFloat()
+                    val label = obj.optString("label", desc).take(32)
+                    return GroundHit(px, py, label) to null
+                }
+            } catch (e: Exception) {
+                lastError = "$model error: ${e.message ?: "failed"}"
+            }
+        }
+        return null to (lastError ?: "grounding_failed")
+    }
 
     /**
      * Generates clean multi-stroke vector polylines for ANY complex scene or object
-     * (e.g. 'sports bike', 'robot', 'castle', 'elephant', 'India flag'), mapped into
-     * the pixel rectangle centered at (cx, cy) with radii (rx, ry).
+     * mapped into the pixel rectangle centered at (cx, cy) with radii (rx, ry).
      */
     fun generateComplexDrawingStrokes(
         description: String,
@@ -46,11 +143,11 @@ class GeminiPlannerClient(private val apiKey: String) {
         val systemText =
             "You are a precision vector line-art artist. Convert the drawing request into clean, recognizable, " +
                 "multi-stroke vector line drawings inside a normalized 0..1000 square canvas (center 500,500, margin 80).\n" +
-                "- Use 5 to 20 separate strokes (lift pen between parts/wheels/limbs/details).\n" +
-                "- For circles/curves, emit 14-24 smooth evenly spaced points.\n" +
-                "- Max ~200 total points across all strokes.\n" +
+                "- Use 5 to 18 separate strokes (lift pen between parts/wheels/limbs/details).\n" +
+                "- For circles/curves, emit 14-22 smooth evenly spaced points.\n" +
+                "- Max ~180 total points across all strokes.\n" +
                 "Return STRICT JSON ONLY:\n" +
-                "{\"strokes\":[[{\"x\":500,\"y\":200},{\"x\":600,\"y\":400}], ...]}"
+                "{\"strokes\":[[{\"x\":500,\"y\":200},{\"x\":600,\"y\":400}]]}"
 
         val bodyJson = JSONObject()
             .put(
@@ -68,8 +165,9 @@ class GeminiPlannerClient(private val apiKey: String) {
             .put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.25)
+                    .put("temperature", 0.2)
                     .put("responseMimeType", "application/json")
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             )
             .toString()
 
@@ -86,7 +184,7 @@ class GeminiPlannerClient(private val apiKey: String) {
                 client.newCall(req).execute().use { resp ->
                     val rawResp = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        lastError = "$model HTTP ${resp.code}: ${rawResp.take(160)}"
+                        lastError = "$model HTTP ${resp.code}: ${rawResp.take(140)}"
                         Log.e("GliderPlanner", lastError!!)
                         return@use
                     }

@@ -1,13 +1,14 @@
 """
-Background Gemini Live 1 Thinking Mode agent for Windows desktop.
+Background Gemini 4 Live desktop agent for Windows.
 
 Runs an asyncio loop in a dedicated worker thread while emitting Qt signals
 to the transparent desktop overlay & launcher window:
-- Continuous 960px JPEG live screen feed (RAM-only, zero retention)
+- Network-adaptive JPEG live screen feed (RAM-only, zero retention)
 - 16 kHz mono PCM mic input + 24 kHz mono PCM voice playback (sounddevice)
-- Native multi-step reasoning (`models/gemini-live-1`, thinkingLevel=LOW, NON_BLOCKING tools)
-- Automatic 1-shot fallback to `models/gemini-4-live` (fast mode)
-- Full mouse/keyboard/window/app/URL/drawing control with instant post-action frame push
+- Fast synchronous BLOCKING mode (`models/gemini-4-live`, thinkingConfig omitted)
+  with automatic 1-shot fallback to `models/gemini-live-1` (fast mode)
+- Optional Beta Thinking Mode toggle (off by default due to upstream filler-loop bug)
+- Full mouse/keyboard/window/app/URL/file/drawing control with post-action frame push
 """
 
 from __future__ import annotations
@@ -49,22 +50,22 @@ WS_ENDPOINT = (
 
 LOG_PATH = _config_dir() / "glider.log"
 
-# (tier_name, target_width (0=full native up to 2560px), jpeg_quality, min_gap_s)
+# (tier_name, target_width, jpeg_quality, min_gap_s)
 STREAM_TIERS = (
-    ("LOW", 960, 62, 1.55),
-    ("BALANCED", 1280, 76, 1.15),
-    ("HIGH", 1600, 84, 0.95),
-    ("ULTRA", 0, 88, 0.85),
+    ("LOW", 960, 62, 1.5),
+    ("BALANCED", 1280, 76, 1.0),
+    ("HIGH", 1600, 82, 0.9),
+    ("ULTRA", 1920, 85, 0.9),
 )
 
 
 class _AdaptiveStreamQuality:
-    """Dynamically scales screen capture resolution up to native monitor res based on real upload speed."""
+    """Dynamically scales screen capture resolution up to 1080p auto (2560px manual Native) based on real upload speed."""
 
     def __init__(self, mode: str = "auto") -> None:
         self.mode = (mode or "auto").lower()
-        # Start optimistic at HIGH (1600px q84) and ramp right up to ULTRA (native) on fast links.
-        self._tier_idx = 2
+        # Start at BALANCED (1280px q76, ~80-120 KB) so initial actions never stall on normal links.
+        self._tier_idx = 1
         self._ewma_ms = 120.0
         self._fast_streak = 0
         self._slow_streak = 0
@@ -816,7 +817,7 @@ class GliderLiveAgent(QObject):
                 self._log(f"GROUND HIT: '{label}' -> ({px},{py}) on {self.actions.screen_w}x{self.actions.screen_h}")
                 self.actions.click_px(px, py, button=btn, double_click=dbl)
                 self.cursor_moved.emit(px, py, label[:28])
-                time.sleep(max(0.28, self.actions.settle_s() * 0.65))
+                time.sleep(0.18)
                 after_img = self.actions.capture_image()
                 diff = compute_frame_diff(before_img, after_img)
                 screen_changed = diff >= 0.8

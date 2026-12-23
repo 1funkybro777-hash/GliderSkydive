@@ -155,6 +155,10 @@ class GliderOverlayManager(
         mainHandler.post { drawView?.clearAll() }
     }
 
+    fun restyleDrawings(color: Int) {
+        mainHandler.post { drawView?.restyleAll(color) }
+    }
+
     fun moveCursor(targetX: Int, targetY: Int, bubbleText: String? = null) {
         mainHandler.post {
             val view = cursorContainer ?: return@post
@@ -163,9 +167,19 @@ class GliderOverlayManager(
                 cursorBubble?.text = bubbleText
                 cursorBubble?.visibility = View.VISIBLE
             }
-            val dm = context.resources.displayMetrics
-            val clampedX = targetX.coerceIn(dp(6), maxOf(dp(6), dm.widthPixels - dp(120)))
-            val clampedY = targetY.coerceIn(dp(24), maxOf(dp(24), dm.heightPixels - dp(56)))
+            val realW: Int
+            val realH: Int
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val bounds = windowManager.currentWindowMetrics.bounds
+                realW = bounds.width()
+                realH = bounds.height()
+            } else {
+                val dm = context.resources.displayMetrics
+                realW = dm.widthPixels
+                realH = dm.heightPixels
+            }
+            val clampedX = targetX.coerceIn(dp(6), maxOf(dp(6), realW - dp(120)))
+            val clampedY = targetY.coerceIn(dp(24), maxOf(dp(24), realH - dp(56)))
 
             activeAnimator?.cancel()
             val startX = params.x

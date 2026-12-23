@@ -332,9 +332,14 @@ class GliderAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Returns the package name of the currently active window for fast settle polling. */
+    fun getCurrentPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
     /**
      * Searches across ALL interactive windows (active app + system dialogs/popups)
-     * and clicks the first node matching [query], falling back to a real tap on its center.
+     * and clicks the best ranked visible node matching [query]:
+     *   exact clickable > exact visible > shortest partial clickable > shortest partial visible.
+     * Ignores empty/zero-size nodes so clicks never hit invisible containers.
      */
     fun clickByText(query: String): String {
         val needle = query.lowercase().trim()
@@ -342,12 +347,13 @@ class GliderAccessibilityService : AccessibilityService() {
         val roots = allRoots()
         if (roots.isEmpty()) return "no_active_window"
 
-        val exactMatches = mutableListOf<AccessibilityNodeInfo>()
-        val partialMatches = mutableListOf<AccessibilityNodeInfo>()
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        val rect = Rect()
         for (r in roots) {
-            collectTextMatches(r, needle, exactMatches, partialMatches)
+            collectTextMatches(r, needle, candidates, rect)
         }
-        val match = exactMatches.firstOrNull() ?: partialMatches.firstOrNull() ?: return "not_found"
+        if (candidates.isEmpty()) return "not_found"
+        val match = candidates.sortedBy { it.second }.first().first
 
         var clickable: AccessibilityNodeInfo? = match
         while (clickable != null && !clickable.isClickable) {
@@ -357,7 +363,6 @@ class GliderAccessibilityService : AccessibilityService() {
             return "clicked:${match.text ?: match.contentDescription ?: query}"
         }
 
-        val rect = Rect()
         match.getBoundsInScreen(rect)
         if (!rect.isEmpty) {
             val tapped = tap(rect.exactCenterX(), rect.exactCenterY())
@@ -369,19 +374,32 @@ class GliderAccessibilityService : AccessibilityService() {
     private fun collectTextMatches(
         node: AccessibilityNodeInfo?,
         needle: String,
-        exact: MutableList<AccessibilityNodeInfo>,
-        partial: MutableList<AccessibilityNodeInfo>,
+        out: MutableList<Pair<AccessibilityNodeInfo, Int>>,
+        tmpRect: Rect,
     ) {
         if (node == null || !node.isVisibleToUser) return
         val t = node.text?.toString()?.lowercase()?.trim().orEmpty()
         val d = node.contentDescription?.toString()?.lowercase()?.trim().orEmpty()
-        if (t == needle || d == needle) {
-            exact.add(node)
-        } else if (t.contains(needle) || d.contains(needle)) {
-            partial.add(node)
+        val exact = (t == needle || d == needle)
+        val partial = !exact && (t.contains(needle) || d.contains(needle))
+        if (exact || partial) {
+            node.getBoundsInScreen(tmpRect)
+            if (!tmpRect.isEmpty && tmpRect.width() > 2 && tmpRect.height() > 2) {
+                val len = minOf(
+                    if (t.isNotEmpty()) t.length else 999,
+                    if (d.isNotEmpty()) d.length else 999
+                )
+                val baseScore = when {
+                    exact && node.isClickable -> 0
+                    exact -> 100
+                    node.isClickable -> 200
+                    else -> 400
+                }
+                out.add(node to (baseScore + len.coerceAtMost(95)))
+            }
         }
         for (i in 0 until node.childCount) {
-            collectTextMatches(node.getChild(i), needle, exact, partial)
+            collectTextMatches(node.getChild(i), needle, out, tmpRect)
         }
     }
 

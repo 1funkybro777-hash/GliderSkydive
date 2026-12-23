@@ -14,7 +14,7 @@ import requests
 
 from shape_math import Stroke
 
-MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-helium")
+MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
 
 
 def generate_complex_strokes(
@@ -38,7 +38,11 @@ def generate_complex_strokes(
     body = {
         "systemInstruction": {"parts": [{"text": system_text}]},
         "contents": [{"role": "user", "parts": [{"text": f"Draw: {description}"}]}],
-        "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
+        "generationConfig": {
+            "temperature": 0.25,
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
     }
 
     encoded_key = urllib.parse.quote(api_key.strip(), safe="")
@@ -47,7 +51,7 @@ def generate_complex_strokes(
     for model in MODELS:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={encoded_key}"
-            resp = requests.post(url, json=body, timeout=22)
+            resp = requests.post(url, json=body, timeout=12)
             if not resp.ok:
                 last_error = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"
                 continue

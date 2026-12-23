@@ -22,10 +22,10 @@ from typing import Optional, Tuple
 import requests
 from PIL import Image
 
-GROUNDING_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-helium")
+GROUNDING_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
 
 
-def _img_to_jpeg_b64(img: Image.Image, max_width: int = 1920, quality: int = 90) -> str:
+def _img_to_jpeg_b64(img: Image.Image, max_width: int = 1280, quality: int = 84) -> str:
     work = img
     if max_width > 0 and work.width > max_width:
         ratio = max_width / float(work.width)
@@ -40,7 +40,7 @@ def _call_grounding_json(
     api_key: str,
     jpeg_b64: str,
     prompt: str,
-    timeout: float = 16.0,
+    timeout: float = 10.0,
 ) -> Tuple[Optional[dict], str]:
     body = {
         "contents": [
@@ -55,6 +55,7 @@ def _call_grounding_json(
         "generationConfig": {
             "temperature": 0.0,
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     encoded_key = urllib.parse.quote(api_key.strip(), safe="")
@@ -127,7 +128,7 @@ def locate_target(
         'If not clearly visible, return {"found": false, "label": "", "box_2d": []}.'
     )
 
-    b64_p1 = _img_to_jpeg_b64(full_img, max_width=1920, quality=90)
+    b64_p1 = _img_to_jpeg_b64(full_img, max_width=1280, quality=84)
     parsed, info = _call_grounding_json(api_key, b64_p1, prompt_p1)
     if parsed is None:
         return None, None, "", info
@@ -149,19 +150,19 @@ def locate_target(
     cx = (left + right) * 0.5
     cy = (top + bottom) * 0.5
 
-    # Pass 2: Zoom-crop refinement for small controls (e.g., YouTube gear, Quality row, close X)
-    if bw < 200 or bh < 130:
-        pad_x = max(180.0, bw * 2.5)
-        pad_y = max(130.0, bh * 2.5)
+    # Pass 2: Zoom-crop refinement ONLY for truly microscopic icons (<48x34 px) so normal
+    # buttons, menu rows, and video thumbnails finish in one fast sub-second call.
+    if bw < 48 or bh < 34:
+        pad_x = max(140.0, bw * 2.5)
+        pad_y = max(100.0, bh * 2.5)
         c_left = max(0, int(cx - pad_x))
         c_top = max(0, int(cy - pad_y))
         c_right = min(w, int(cx + pad_x))
         c_bottom = min(h, int(cy + pad_y))
         if (c_right - c_left) >= 60 and (c_bottom - c_top) >= 60:
             crop = full_img.crop((c_left, c_top, c_right, c_bottom))
-            # Upscale tiny crop so the model sees razor-sharp icon details
-            if crop.width < 960:
-                scale = min(2.0, 960.0 / float(crop.width))
+            if crop.width < 800:
+                scale = min(2.0, 800.0 / float(crop.width))
                 crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.Resampling.LANCZOS)
             prompt_p2 = (
                 f"This is a zoomed-in crop of the screen around: \"{desc}\".\n"
@@ -169,8 +170,8 @@ def locate_target(
                 'Return STRICT JSON ONLY: {"found": true, "label": "short name", "box_2d": [ymin, xmin, ymax, xmax]} '
                 "(0..1000 normalized to THIS cropped image)."
             )
-            b64_p2 = _img_to_jpeg_b64(crop, max_width=1280, quality=92)
-            parsed2, _ = _call_grounding_json(api_key, b64_p2, prompt_p2, timeout=12.0)
+            b64_p2 = _img_to_jpeg_b64(crop, max_width=960, quality=88)
+            parsed2, _ = _call_grounding_json(api_key, b64_p2, prompt_p2, timeout=6.0)
             if parsed2 is not None:
                 box2 = _extract_box(parsed2)
                 if box2 is not None:

@@ -1,9 +1,13 @@
-# Glider — Autonomous Gemini Live 1 Agent (Android & Windows)
+# Glider — Autonomous Gemini 4 Live Agent (Android & Windows)
 
-A native background agent for both **Android phones** and **Windows laptops**, powered by **Gemini Live 1** (`models/gemini-live-1` with native Thinking Mode and automatic fallback to `models/gemini-4-live`).
+A fast, lightweight background AI agent for both **Android phones** and **Windows laptops**, powered by **Gemini 4 Live** (`models/gemini-4-live` in fast synchronous `BLOCKING` mode, with automatic fallback to `models/gemini-live-1`).
 
-- **Android (`android-app/`)**: Native Kotlin agent with `MediaProjection` live screen streaming, 16 kHz / 24 kHz voice I/O, `AccessibilityService` control, smooth parametric & AI vector drawing, Teaching Mode, encrypted Keystore API key entry, and a clean floating overlay (`● 00:00` stop pill + gliding cursor).
-- **Windows (`windows-app/`)**: Native Python/PySide6 desktop agent with `mss` RAM-only 960px screen vision, `sounddevice` voice I/O, `pyautogui` / Unicode-safe typing / Start Menu app launching, DPAPI-encrypted API key storage, and the same clean floating overlay.
+- **Android (`android-app/`)**: Lightweight native Kotlin agent with network-adaptive `720px` `MediaProjection` live screen streaming (OkHttp backpressure), 16 kHz / 24 kHz voice I/O, instant `AccessibilityService` control (with fast single-pass vision fallback), smooth parametric & AI vector drawing, Teaching Mode, encrypted Keystore API key entry, and a clean floating overlay (`● 00:00` stop pill + gliding cursor).
+- **Windows (`windows-app/`)**: Native Python/PySide6 desktop agent with network-adaptive JPEG screen vision (`Auto` 960–1920px, optional `Native` up to 2560px), `sounddevice` voice I/O, native Win32 `SendInput` control, single-pass `gemini-3.5-flash-lite` (`thinkingBudget: 0`) click grounding with microscopic-icon zoom fallback, file organizer (`file_action`), human mouse override, double-`Esc` / `Ctrl+Shift+X` hard stop, `Ctrl+Alt+M` mute, taskbar tray menu, DPAPI-encrypted API key storage, and the same clean floating overlay.
+
+## API & Architecture Documentation
+
+See [`docs/API_ARCHITECTURE.md`](docs/API_ARCHITECTURE.md) for the complete technical breakdown of every Gemini endpoint, model, tool declaration, adaptive streaming tier, latency budget, error-handling path, and security control across Android and Windows.
 
 ## Downloads from GitHub Actions
 
