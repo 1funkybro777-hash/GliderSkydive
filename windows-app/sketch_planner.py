@@ -67,6 +67,11 @@ def generate_complex_strokes(
                 continue
             strokes = _parse_strokes(text, cx, cy, rx, ry)
             if strokes:
+                try:
+                    from plugins import drawing_plugin
+                    strokes = drawing_plugin.smooth_strokes(strokes, samples_per_seg=3)
+                except Exception:
+                    pass
                 return strokes, None
             last_error = f"{model} returned 0 valid strokes"
         except Exception as exc:

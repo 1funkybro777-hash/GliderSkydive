@@ -201,7 +201,7 @@ class GeminiPlannerClient(private val apiKey: String) {
                     }
                     val strokes = parseStrokes(text, cx, cy, rx, ry)
                     if (strokes.isNotEmpty()) {
-                        return strokes to null
+                        return GliderDrawingPlugin.smoothStrokes(strokes, samplesPerSeg = 3) to null
                     }
                     lastError = "$model returned 0 valid strokes"
                 }

@@ -355,6 +355,14 @@ class GliderAgentService : Service() {
                 geminiClient?.sendToolResponse(callId, name, response.put("status", "restyled"))
                 return
             }
+            "system_control" -> {
+                val act = args.optString("action", "")
+                val value = args.optString("value", "")
+                val out = GliderSystemPlugin.handleAction(this, act, value)
+                overlay?.showBubble("Plugin: ${act.take(14)}")
+                geminiClient?.sendToolResponse(callId, name, out)
+                return
+            }
         }
 
         val acc = GliderAccessibilityService.instance
@@ -509,6 +517,7 @@ class GliderAgentService : Service() {
                     }
                 }
                 "draw_touch" -> handleDrawTouch(acc, args, response)
+                "draw_text" -> handleDrawText(acc, args, response)
                 else -> response.put("error", "unknown_tool:$name")
             }
         } catch (e: Exception) {
@@ -519,13 +528,37 @@ class GliderAgentService : Service() {
         geminiClient?.sendToolResponse(callId, name, response)
     }
 
+    private fun handleDrawText(acc: GliderAccessibilityService, args: JSONObject, response: JSONObject) {
+        val text = args.optString("text", "").trim()
+        if (text.isEmpty()) {
+            response.put("error", "empty_text")
+            return
+        }
+        val cx = normToPxX(args.optDouble("x", 500.0))
+        val cy = normToPxY(args.optDouble("y", 500.0))
+        val defaultSize = (screenW.toFloat() / maxOf(3f, text.length * 1.15f)).coerceIn(36f, 100f)
+        val size = args.optDouble("size", defaultSize.toDouble()).toFloat()
+        val strokes = GliderDrawingPlugin.textToStrokes(text, cx, cy, size)
+        if (strokes.isEmpty()) {
+            response.put("error", "no_drawable_glyphs")
+            return
+        }
+        overlay?.showBubble("Writing: ${text.take(16)}")
+        val totalDur = (strokes.size * 220L).coerceIn(1000L, 6000L)
+        val done = acc.drawMultiStroke(strokes, totalDur, gapMs = 60L) { px, py ->
+            overlay?.moveCursor(px.toInt(), py.toInt(), "Writing...")
+        }
+        response.put("status", "written").put("text", text).put("strokesCompleted", done)
+    }
+
     private fun handleDrawTouch(acc: GliderAccessibilityService, args: JSONObject, response: JSONObject) {
         val rawShape = args.optString("shape", "").trim()
         val rawPoints = parsePoints(args.optJSONArray("points"))
 
         if (rawShape.isEmpty() && rawPoints.size >= 2) {
-            overlay?.moveCursor(rawPoints.last().x.toInt(), rawPoints.last().y.toInt(), "Drawing")
-            val ok = acc.drawGesture(rawPoints.map { it.x to it.y }, 950L)
+            val smoothed = GliderDrawingPlugin.smoothStroke(rawPoints, samplesPerSeg = 3)
+            overlay?.moveCursor(smoothed.last().x.toInt(), smoothed.last().y.toInt(), "Drawing")
+            val ok = acc.drawGesture(smoothed.map { it.x to it.y }, 950L)
             response.put("status", if (ok) "drawn_path" else "gesture_failed")
             return
         }
@@ -549,7 +582,10 @@ class GliderAgentService : Service() {
 
         val strokes: List<List<PointF>>
         val source: String
-        if (builtInMatch != null && GliderShapeMath.hasBuiltIn(builtInMatch)) {
+        if (GliderDrawingPlugin.hasExtra(lower)) {
+            strokes = GliderDrawingPlugin.generateExtra(lower, cx, cy, r, r)
+            source = "plugin:$lower"
+        } else if (builtInMatch != null && GliderShapeMath.hasBuiltIn(builtInMatch)) {
             strokes = GliderShapeMath.generateStrokes(builtInMatch, cx, cy, r, r)
             source = "template:$builtInMatch"
         } else {
@@ -560,11 +596,11 @@ class GliderAgentService : Service() {
                 return
             }
             strokes = planned
-            source = "ai_vector"
+            source = "ai_vector_smoothed"
         }
 
-        val totalDur = (strokes.size * 360L).coerceIn(1200L, 6000L)
-        val done = acc.drawMultiStroke(strokes, totalDur, gapMs = 80L) { px, py ->
+        val totalDur = (strokes.size * 340L).coerceIn(1200L, 6000L)
+        val done = acc.drawMultiStroke(strokes, totalDur, gapMs = 75L) { px, py ->
             overlay?.moveCursor(px.toInt(), py.toInt(), "Drawing...")
         }
         response.put("status", "drawn").put("source", source).put("strokesCompleted", done)
@@ -616,7 +652,11 @@ class GliderAgentService : Service() {
                 val cx = normToPxX(args.optDouble("x", 500.0))
                 val cy = normToPxY(args.optDouble("y", 500.0))
                 val r = (args.optDouble("radius", 140.0).coerceIn(20.0, 460.0) / 1000.0 * minDim).toFloat()
-                val strokes = GliderShapeMath.generateStrokes(kind, cx, cy, r, r)
+                val strokes = if (GliderDrawingPlugin.hasExtra(kind)) {
+                    GliderDrawingPlugin.generateExtra(kind, cx, cy, r, r)
+                } else {
+                    GliderShapeMath.generateStrokes(kind, cx, cy, r, r)
+                }
                 GliderDrawOverlayView.Shape.MultiStroke(strokes, cx - r, cy - r - 16f, color, strokeWidth, label)
             }
         }

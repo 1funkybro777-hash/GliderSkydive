@@ -37,6 +37,7 @@ from desktop_actions import (
     is_mute_hotkey_pressed,
 )
 from key_store import _config_dir
+from plugins import drawing_plugin, list_plugins, load_user_plugins, system_plugin, uia_plugin
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
 from vision_grounder import detect_canvas_bounds, locate_target
@@ -276,7 +277,7 @@ def build_setup_payload(
         ),
         _fn(
             "draw_mouse",
-            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Automatically detects and fits inside the white canvas bounds! Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch.",
+            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Auto-detects blank canvas bounds & smooths all curves! Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports ANY custom description via smoothed AI vector sketch.",
             {
                 "shape": _prop("STRING", "Template name or custom drawing description"),
                 "x": _prop("NUMBER", "Optional center X 0-1000 (omit to auto-center inside detected canvas)"),
@@ -285,6 +286,18 @@ def build_setup_payload(
                 "points": {"type": "ARRAY", "items": point_item, "description": "Optional raw freehand points"},
             },
             [],
+            enable_thinking,
+        ),
+        _fn(
+            "draw_text",
+            "Write English words, numbers, or labels inside MS Paint / Whiteboard / browser canvas using smooth single-line vector mouse strokes (auto-fits inside detected canvas).",
+            {
+                "text": _prop("STRING", "Short text to draw (letters, digits, ! ? - + . : /)"),
+                "x": _prop("NUMBER", "Optional center X 0-1000"),
+                "y": _prop("NUMBER", "Optional center Y 0-1000"),
+                "size": _prop("NUMBER", "Optional letter height in pixels (default 80)"),
+            },
+            ["text"],
             enable_thinking,
         ),
         _fn("clear_drawings", "Clear all drawn overlay shapes from the screen.", {}, [], enable_thinking),
@@ -305,6 +318,16 @@ def build_setup_payload(
                 "pattern": _prop("STRING", "Optional glob pattern for move, e.g. '*.pdf'"),
             },
             ["action", "path"],
+            enable_thinking,
+        ),
+        _fn(
+            "system_control",
+            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), list_plugins.",
+            {
+                "action": _prop("STRING", "Plugin action name"),
+                "value": _prop("STRING", "Optional value for volume_set, brightness_set, clipboard_set, calc"),
+            },
+            ["action"],
             enable_thinking,
         ),
     ]
@@ -804,17 +827,45 @@ class GliderLiveAgent(QObject):
                 self.bubble_changed.emit(f"Files: {str(args.get('action', ''))[:14]}")
                 self._force_frame.set()
                 return res
+            if name == "system_control":
+                act = str(args.get("action", "")).strip().lower()
+                val = str(args.get("value", "")).strip()
+                if act == "list_plugins":
+                    return {"status": "ok", "plugins": list_plugins()}
+                if act == "read_ui":
+                    items = uia_plugin.read_ui_tree(40)
+                    return {"status": "ok", "uiaAvailable": uia_plugin.is_available(), "controls": items}
+                res = system_plugin.handle_action(act, val)
+                if "error" in res:
+                    for up in load_user_plugins():
+                        try:
+                            out = up["handler"](act, args)
+                            if isinstance(out, dict):
+                                res = out
+                                break
+                        except Exception:
+                            continue
+                self.bubble_changed.emit(f"Plugin: {act[:14]}")
+                return res
             if name == "click_target":
                 desc = str(args.get("description", "")).strip()
                 btn = str(args.get("button", "left"))
                 dbl = bool(args.get("doubleClick", False))
                 self.bubble_changed.emit(f"Finding {desc[:18]}")
                 before_img = self.actions.capture_image()
-                px, py, label, err = locate_target(self.api_key, before_img, desc)
+                via = "vision"
+                # 1) Instant ~50ms Windows UI Automation lookup first (exact native coordinates!)
+                uia_hit = uia_plugin.find_target(desc)
+                if uia_hit is not None:
+                    px, py, label = uia_hit
+                    err = None
+                    via = "uia"
+                else:
+                    px, py, label, err = locate_target(self.api_key, before_img, desc)
                 if err or px is None or py is None:
                     self._log(f"GROUND MISS: {desc[:60]} -> {err}")
                     return {"error": err or "target_not_found"}
-                self._log(f"GROUND HIT: '{label}' -> ({px},{py}) on {self.actions.screen_w}x{self.actions.screen_h}")
+                self._log(f"GROUND HIT ({via}): '{label}' -> ({px},{py}) on {self.actions.screen_w}x{self.actions.screen_h}")
                 self.actions.click_px(px, py, button=btn, double_click=dbl)
                 self.cursor_moved.emit(px, py, label[:28])
                 time.sleep(0.18)
@@ -824,6 +875,7 @@ class GliderLiveAgent(QObject):
                 self._force_frame.set()
                 return {
                     "status": "clicked",
+                    "via": via,
                     "target": label,
                     "px": px,
                     "py": py,
@@ -894,6 +946,8 @@ class GliderLiveAgent(QObject):
                 return {"result": res}
             if name == "draw_mouse":
                 return self._handle_draw_mouse(args)
+            if name == "draw_text":
+                return self._handle_draw_text(args)
             return {"error": f"unknown_tool:{name}"}
         except Exception as exc:
             err_str = str(exc)
@@ -901,12 +955,43 @@ class GliderLiveAgent(QObject):
                 self.error_occurred.emit(err_str)
             return {"error": err_str}
 
+    def _handle_draw_text(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        text = str(args.get("text", "")).strip()
+        if not text:
+            return {"error": "empty_text"}
+        bounds = None
+        if "x" not in args and "y" not in args:
+            try:
+                bounds = detect_canvas_bounds(self.api_key, self.actions.capture_image())
+            except Exception:
+                bounds = None
+        if bounds is not None:
+            left, top, right, bottom = bounds
+            cx, cy = (left + right) * 0.5, (top + bottom) * 0.5
+            max_h = max(32.0, min(110.0, (right - left) / max(3.0, len(text) * 0.9)))
+        else:
+            cx, cy = self.actions.norm_to_px(float(args.get("x", 500)), float(args.get("y", 500)))
+            max_h = float(args.get("size", 80))
+        height = float(args.get("size", max_h))
+        strokes = drawing_plugin.text_to_strokes(text, cx, cy, height=height)
+        if not strokes:
+            return {"error": "no_drawable_glyphs"}
+        self.bubble_changed.emit(f"Writing: {text[:16]}")
+        done = self.actions.draw_strokes(
+            strokes,
+            step_sleep_s=0.005,
+            on_progress=lambda px, py: self.cursor_moved.emit(px, py, "Writing..."),
+            is_cancelled=self._stop_event.is_set,
+        )
+        self._force_frame.set()
+        return {"status": "written", "text": text, "strokesCompleted": done}
+
     def _handle_draw_mouse(self, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_shape = str(args.get("shape", "")).strip()
         raw_pts = args.get("points") or []
         if not raw_shape and isinstance(raw_pts, list) and len(raw_pts) >= 2:
             pts = [self.actions.norm_to_px(float(p["x"]), float(p["y"])) for p in raw_pts if isinstance(p, dict) and "x" in p and "y" in p]
-            done = self.actions.draw_strokes([pts], is_cancelled=self._stop_event.is_set)
+            done = self.actions.draw_strokes([drawing_plugin.smooth_stroke(pts, 3)], is_cancelled=self._stop_event.is_set)
             return {"status": "drawn_path", "strokes": done}
 
         bounds = None
@@ -933,15 +1018,19 @@ class GliderLiveAgent(QObject):
             r = max(24.0, (max(20.0, min(460.0, rad)) / 1000.0) * min(self.actions.screen_w, self.actions.screen_h))
 
         self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
-        built_in = self.actions.draw_built_in_or_check(raw_shape, nx, ny, rad)
-        if built_in:
-            strokes = built_in
-            source = f"template:{raw_shape}"
+        if drawing_plugin.has_extra(raw_shape):
+            strokes = drawing_plugin.generate_extra(raw_shape, cx, cy, r, r)
+            source = f"plugin:{raw_shape}"
         else:
-            strokes, err = generate_complex_strokes(self.api_key, raw_shape, cx, cy, r, r)
-            if not strokes:
-                return {"error": err or "sketch_failed"}
-            source = "ai_vector"
+            built_in = self.actions.draw_built_in_or_check(raw_shape, nx, ny, rad)
+            if built_in:
+                strokes = built_in
+                source = f"template:{raw_shape}"
+            else:
+                strokes, err = generate_complex_strokes(self.api_key, raw_shape, cx, cy, r, r)
+                if not strokes:
+                    return {"error": err or "sketch_failed"}
+                source = "ai_vector_smoothed"
 
         if bounds is not None:
             pad = 16.0
@@ -995,6 +1084,9 @@ class GliderLiveAgent(QObject):
 
         cx, cy = self.actions.norm_to_px(args.get("x", 500), args.get("y", 500))
         r = max(20.0, (float(args.get("radius", 140)) / 1000.0) * min_dim)
-        strokes = generate_strokes(kind, cx, cy, r, r)
+        if drawing_plugin.has_extra(kind):
+            strokes = drawing_plugin.generate_extra(kind, cx, cy, r, r)
+        else:
+            strokes = generate_strokes(kind, cx, cy, r, r)
         self.shape_added.emit({"kind": "multistroke", "strokes": strokes, "bx": cx - r, "by": cy - r - 28, "color": color, "label": label})
         return True

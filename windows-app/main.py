@@ -558,6 +558,15 @@ class GliderMainWindow(QMainWindow):
         self._stats_label.setObjectName("muted")
         diag_l.addWidget(self._stats_label)
 
+        try:
+            from plugins import active_plugins_summary
+            plug_txt = active_plugins_summary()
+        except Exception:
+            plug_txt = "SmoothDraw · VectorText · System · Files"
+        plugins_lbl = QLabel(f"Plugins: {plug_txt}")
+        plugins_lbl.setObjectName("muted")
+        diag_l.addWidget(plugins_lbl)
+
         test_row = QHBoxLayout()
         test_row.setSpacing(6)
         test_mouse_btn = QPushButton("Test Mouse")

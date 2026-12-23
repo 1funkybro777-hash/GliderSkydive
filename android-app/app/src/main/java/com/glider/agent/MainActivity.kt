@@ -523,7 +523,7 @@ class MainActivity : AppCompatActivity() {
 
         // Subtle footer branding
         body.addView(TextView(this).apply {
-            text = "Powered by Gemini 4 Live · Fast Control"
+            text = "Gemini 4 Live · Plugins: SmoothDraw · VectorText · System"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#8A9AB0"))

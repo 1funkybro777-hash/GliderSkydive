@@ -156,11 +156,11 @@ Every REST helper explicitly sets:
 
 ## 4. Complete Tool Declarations
 
-### Windows Tools (17) — [`live_agent.py`](../windows-app/live_agent.py)
+### Windows Tools (19) — [`live_agent.py`](../windows-app/live_agent.py)
 
 | Tool | Required Args | Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
-| `click_target` | `description` | `button`, `doubleClick` | **Preferred click**: captures native frame, runs `locate_target`, clicks exact pixel center, verifies with post-click pixel diff (`screenChanged`, `diffScore`). |
+| `click_target` | `description` | `button`, `doubleClick` | **Preferred click**: tries instant ~50 ms **Windows UI Automation** (`uia_plugin`) first, then `locate_target` vision fallback, clicks exact pixel center, verifies with post-click pixel diff (`screenChanged`, `diffScore`). |
 | `click` | `x`, `y` | `button`, `label` | Fallback raw click (`0–1000` normalized) for empty regions (e.g., video center). |
 | `double_click` | `x`, `y` | `label` | Double-click at `0–1000` coordinates. |
 | `move_mouse` | `x`, `y` | `label` | Smooth pointer move (e.g., hover YouTube video to reveal controls). |
@@ -172,13 +172,15 @@ Every REST helper explicitly sets:
 | `open_url` | `url` | — | Opens URL directly in default browser (fastest path for YouTube search). |
 | `list_windows` | — | — | Returns active window title + open desktop window list. |
 | `focus_window` | `title` | — | Brings matching window to foreground by partial title. |
-| `draw_overlay` | `shape` | `x`, `y`, `radius`, `x1`, `y1`, `x2`, `y2`, `color`, `label` | Click-through visual annotations over any app (Teaching Mode). |
-| `draw_mouse` | — | `shape`, `x`, `y`, `radius`, `points` | Smooth mouse strokes inside Paint/Whiteboard; auto-detects blank canvas bounds. |
+| `draw_overlay` | `shape` | `x`, `y`, `radius`, `x1`, `y1`, `x2`, `y2`, `color`, `label` | Click-through visual annotations over any app (Teaching Mode). Includes extra plugin shapes. |
+| `draw_mouse` | — | `shape`, `x`, `y`, `radius`, `points` | Smooth mouse strokes inside Paint/Whiteboard; auto-detects canvas bounds; includes Catmull-Rom curve smoothing + 20+ extra templates (`bicycle`, `clock`, `crown`, `cake`, `laptop`, `phone`, `airplane`, `boat`, `robot`, `lightning`, `music_note`, `cup`, `globe`, `key`, `gift`, `trophy`, `gem`, `dog`, `bird`, `leaf`, `mandala`, `spirograph`, `flowchart`). |
+| `draw_text` | `text` | `x`, `y`, `size` | Writes English letters, digits & punctuation inside Paint/Whiteboard with single-line vector mouse strokes. |
 | `clear_drawings` | — | — | Clears all overlay annotations. |
 | `restyle_drawings` | `color` | — | Recolors all active overlay drawings (color name or `#RRGGBB`). |
 | `file_action` | `action`, `path` | `dest`, `pattern` | Deterministic File Explorer helper: `list`, `mkdir`, `move` (glob e.g. `*.pdf`), `sort_by_type`. |
+| `system_control` | `action` | `value` | Plugin hub: `volume_set`, `volume_up`, `volume_down`, `volume_mute` (`pycaw`), `brightness_set` (`screen-brightness-control`), `media_play_pause`/`next`/`prev`/`stop`, `clipboard_get`/`set`, `calc` (safe AST math), `snap_left`/`right`/`maximize`/`minimize`, `status` (`psutil`), `read_ui` (`uiautomation`), `list_plugins`. Also dispatches optional custom plugins from `%LOCALAPPDATA%\GliderDesktop\plugins\`. |
 
-### Android Tools (15) — [`GeminiLiveClient.kt`](../android-app/app/src/main/java/com/glider/agent/GeminiLiveClient.kt)
+### Android Tools (17) — [`GeminiLiveClient.kt`](../android-app/app/src/main/java/com/glider/agent/GeminiLiveClient.kt)
 
 | Tool | Required Args | Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -193,10 +195,12 @@ Every REST helper explicitly sets:
 | `open_url` | `url` | — | Opens URL/deep link directly (fastest path for YouTube search). |
 | `read_screen` | — | — | Returns interactive UI elements across active app & dialogs with `@(x,y)` coordinates. |
 | `navigate` | `action` | `appName` | `home`, `back`, `recents`, `notifications`, `quick_settings`, `list_apps`, `app_info`, `uninstall`. |
-| `draw_shape` | `shape` | `x`, `y`, `radius`, `x1`, `y1`, `x2`, `y2`, `color`, `label` | Non-touch-blocking visual annotation over any app. |
-| `draw_touch` | — | `shape`, `x`, `y`, `radius`, `points` | Smooth touch drawing inside sketch/doodle apps (math templates or AI vector). |
+| `draw_shape` | `shape` | `x`, `y`, `radius`, `x1`, `y1`, `x2`, `y2`, `color`, `label` | Non-touch-blocking visual annotation over any app (supports extra plugin shapes). |
+| `draw_touch` | — | `shape`, `x`, `y`, `radius`, `points` | Smooth touch drawing inside sketch/doodle apps with Catmull-Rom smoothing + 20+ extra templates (`mandala`, `spirograph`, `flowchart`, `bicycle`, `robot`, etc.). |
+| `draw_text` | `text` | `x`, `y`, `size` | Writes English letters, digits & punctuation inside Paint/Sketch apps with smooth finger strokes. |
 | `clear_drawings` | — | — | Clears all overlay annotations. |
 | `restyle_drawings` | `color` | — | Recolors all active overlay drawings (thread-safe sealed-class `.copy()`). |
+| `system_control` | `action` | `value` | Lightweight native plugin hub (`0 KB` extra deps): `volume_up`/`down`/`mute`/`set`, `media_play_pause`/`next`/`prev`, `flashlight_on`/`off`, `clipboard_get`/`set`, `wifi_settings`, `bluetooth_settings`, `display_settings`, `calc`, `status` (battery/RAM), `list_plugins`. |
 
 ### Coordinate Mapping
 

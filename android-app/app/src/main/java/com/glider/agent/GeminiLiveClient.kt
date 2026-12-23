@@ -163,7 +163,7 @@ class GeminiLiveClient(
             )
             .put("required", JSONArray().put("x").put("y"))
 
-        // Compact, high-signal 15-tool set (fewer tokens = faster responses & higher accuracy)
+        // Compact, high-signal 17-tool set (fewer tokens = faster responses & higher accuracy)
         val toolDecls = JSONArray()
             .put(
                 fn(
@@ -300,7 +300,7 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "draw_touch",
-                    "Real smooth finger drawing inside Paint/Sketch/Story/Doodle apps. Built-in exact templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow. Also supports ANY custom description via AI vector sketch, or custom points array.",
+                    "Real smooth finger drawing inside Paint/Sketch/Story/Doodle apps (auto-smoothed!). Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports ANY custom description via smoothed AI vector sketch.",
                     mapOf(
                         "shape" to prop("STRING", "Shape template or ANY custom drawing description (e.g. 'sports bike', 'robot', 'castle', 'elephant')"),
                         "x" to prop("NUMBER", "Center X 0-1000 (default 500)"),
@@ -309,6 +309,20 @@ class GeminiLiveClient(
                         "points" to JSONObject().put("type", "ARRAY").put("items", pointItem).put("description", "Optional raw freehand points")
                     ),
                     emptyList(),
+                    enableThinking
+                )
+            )
+            .put(
+                fn(
+                    "draw_text",
+                    "Write English letters, digits, or short labels inside Paint/Sketch/Story apps using smooth single-line finger strokes.",
+                    mapOf(
+                        "text" to prop("STRING", "Short text to draw"),
+                        "x" to prop("NUMBER", "Center X 0-1000 (default 500)"),
+                        "y" to prop("NUMBER", "Center Y 0-1000 (default 500)"),
+                        "size" to prop("NUMBER", "Letter height in px (default 84)")
+                    ),
+                    listOf("text"),
                     enableThinking
                 )
             )
@@ -336,6 +350,18 @@ class GeminiLiveClient(
                     "Change the color of all active overlay drawings (e.g. 'blue', 'green', 'yellow', '#00FF88').",
                     mapOf("color" to prop("STRING", "Color name or #RRGGBB hex")),
                     listOf("color"),
+                    enableThinking
+                )
+            )
+            .put(
+                fn(
+                    "system_control",
+                    "Fast built-in Android plugin hub: volume_up, volume_down, volume_mute, volume_set (value=0..100), media_play_pause, media_next, media_prev, flashlight_on, flashlight_off, clipboard_get, clipboard_set (value=text), wifi_settings, bluetooth_settings, display_settings, calc (value=math expr), status (battery/RAM), list_plugins.",
+                    mapOf(
+                        "action" to prop("STRING", "Plugin action name"),
+                        "value" to prop("STRING", "Optional value for volume_set, clipboard_set, calc")
+                    ),
+                    listOf("action"),
                     enableThinking
                 )
             )
