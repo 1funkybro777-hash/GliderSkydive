@@ -40,7 +40,7 @@ from key_store import _config_dir
 from plugins import drawing_plugin, list_plugins, load_user_plugins, system_plugin, uia_plugin
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
-from vision_grounder import detect_canvas_bounds, locate_target
+from vision_grounder import detect_canvas_bounds, locate_target, verify_screen
 
 PRIMARY_MODEL = "models/gemini-4-live"
 FALLBACK_MODEL = "models/gemini-live-1"
@@ -154,7 +154,7 @@ def build_setup_payload(
     teaching_mode: bool,
     speed_mode: str,
     custom_instructions: str,
-    confirm_sensitive: bool = False,
+    confirm_sensitive: bool = True,
 ) -> Dict[str, Any]:
     point_item = {
         "type": "OBJECT",
@@ -170,6 +170,7 @@ def build_setup_payload(
                 "description": _prop("STRING", "Precise visual description of what to click"),
                 "button": _prop("STRING", "left, right, or middle (default left)"),
                 "doubleClick": _prop("BOOLEAN", "True for double-click (default false)"),
+                "confirmed": _prop("BOOLEAN", "Set true ONLY after user explicitly confirms a sensitive-screen action"),
             },
             ["description"],
             enable_thinking,
@@ -223,22 +224,32 @@ def build_setup_payload(
         ),
         _fn(
             "type_text",
-            "Type text into the focused field (supports Unicode & Hindi via clipboard paste).",
-            {"text": _prop("STRING", "Text to type"), "pressEnter": _prop("BOOLEAN", "Press Enter after typing")},
+            "Type text into the focused field (supports Unicode & Hindi via clipboard paste). Returns screenChanged visual check.",
+            {
+                "text": _prop("STRING", "Text to type"),
+                "pressEnter": _prop("BOOLEAN", "Press Enter after typing"),
+                "confirmed": _prop("BOOLEAN", "Set true ONLY after user confirms on a sensitive screen"),
+            },
             ["text"],
             enable_thinking,
         ),
         _fn(
             "hotkey",
             "Press a key or keyboard shortcut, e.g. ['ctrl','t'], ['alt','tab'], ['win','d'], ['ctrl','l'], ['enter'].",
-            {"keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Keys in order"}},
+            {
+                "keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Keys in order"},
+                "confirmed": _prop("BOOLEAN", "Set true ONLY after user confirms a destructive shortcut (delete/alt+f4)"),
+            },
             ["keys"],
             enable_thinking,
         ),
         _fn(
             "open_app",
             "Launch any Windows app (chrome, edge, notepad, paint, calculator, explorer, settings, installed apps, vscode, cmd, powershell, spotify, whatsapp, telegram, discord, etc.).",
-            {"appName": _prop("STRING", "App name")},
+            {
+                "appName": _prop("STRING", "App name"),
+                "confirmed": _prop("BOOLEAN", "Set true ONLY after user confirms opening system settings/uninstall"),
+            },
             ["appName"],
             enable_thinking,
         ),
@@ -310,19 +321,29 @@ def build_setup_payload(
         ),
         _fn(
             "file_action",
-            "Fast deterministic Windows File Explorer helper (zero misclicks). Supports 'list', 'mkdir', 'move' (supports pattern like '*.pdf'), and 'sort_by_type' (auto-sorts PDFs/Documents/Images/Videos/Audio/Archives/Installers). Shortcuts: Desktop, Downloads, Documents, Pictures, Videos, Music.",
+            "Fast deterministic Windows File Explorer helper (zero misclicks). Supports 'list', 'mkdir', 'move' (supports pattern like '*.pdf'), and 'sort_by_type' (auto-sorts PDFs/Documents/Images/Videos/Audio/Archives/Installers). All moves/sorts are undoable as batch groups and verified on disk. Shortcuts: Desktop, Downloads, Documents, Pictures, Videos, Music.",
             {
                 "action": _prop("STRING", "list, mkdir, move, or sort_by_type"),
                 "path": _prop("STRING", "Source folder or file (e.g. 'Downloads', 'Desktop', or full path)"),
                 "dest": _prop("STRING", "Destination path or new folder name"),
                 "pattern": _prop("STRING", "Optional glob pattern for move, e.g. '*.pdf'"),
+                "confirmed": _prop("BOOLEAN", "Set true ONLY after user explicitly confirms moving or sorting files"),
             },
             ["action", "path"],
             enable_thinking,
         ),
         _fn(
+            "verify_action",
+            "Visually verify whether the last important action actually succeeded (e.g. 'YouTube quality is set to 1080p', 'Downloads PDFs moved', 'cat drawing visible on canvas', 'Hello typed in Notepad'). Runs a fast single-pass vision check on a fresh screenshot and reports verified true/false plus what is actually visible.",
+            {
+                "expectation": _prop("STRING", "Exact visible outcome to verify"),
+            },
+            ["expectation"],
+            enable_thinking,
+        ),
+        _fn(
             "system_control",
-            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), history (recent action log), undo (undo last file move or Ctrl+Z), list_plugins.",
+            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), history (recent task history with completed/failed/pending & timestamps), undo (undo last file move/glob/sort_by_type batch or Ctrl+Z), list_plugins.",
             {
                 "action": _prop("STRING", "Plugin action name"),
                 "value": _prop("STRING", "Optional value for volume_set, brightness_set, clipboard_set, calc"),
@@ -341,10 +362,11 @@ def build_setup_payload(
         mode_block = (
             " FULL AUTONOMOUS MODE (Skydive-style, PINPOINT ACCURACY):\n"
             "- NEVER guess raw click(x,y) coordinates for buttons, icons, menu items, videos, or text fields! ALWAYS call click_target(description='...') — it uses full native-res vision grounding + 3x zoom crop.\n"
-            "- If click_target returns screenChanged=false, double-check the live screen and retry cleanly with a clearer description.\n"
-            "- For organizing/moving PDFs or files in Desktop/Downloads/Documents, ALWAYS call file_action (faster & 100% accurate vs dragging files).\n"
+            "- If click_target/type_text/draw_mouse returns screenChanged=false, double-check the live screen and retry cleanly.\n"
+            "- ACTION VERIFICATION: After every important action (e.g. changing YouTube quality to 1080p, typing important text, drawing on a canvas, or moving files), call verify_action(expectation='...') or check the returned 'verified' field, then honestly report success or failure!\n"
+            "- For organizing/moving PDFs or files in Desktop/Downloads/Documents, ALWAYS call file_action (faster, verified on disk, & batch-undoable).\n"
             "- NEVER stop after just opening an app! Keep chaining tools until the ENTIRE user request is visibly finished.\n"
-            "- For YouTube video resolution/quality: (1) if player controls are hidden, move_mouse to center of video first; (2) click_target('YouTube video player Settings gear icon at bottom right'); (3) click_target('Quality menu item'); (4) click_target('1080p' or highest available resolution).\n"
+            "- For YouTube video resolution/quality: (1) if player controls are hidden, move_mouse to center of video first; (2) click_target('YouTube video player Settings gear icon at bottom right'); (3) click_target('Quality menu item'); (4) click_target('1080p' or highest available resolution); (5) verify_action('YouTube video quality is 1080p').\n"
             "- For YouTube search: call open_url('https://www.youtube.com/results?search_query=...') directly, then call click_target('first matching video title or thumbnail').\n"
             "- For drawings in Paint/Whiteboard: ALWAYS call draw_mouse(shape='...') without guessing points or coordinates — Glider automatically finds the blank canvas bounds and draws cleanly inside it.\n"
             "- For Windows app uninstall, call open_app('installed apps')."
@@ -357,8 +379,10 @@ def build_setup_payload(
     )
     if confirm_sensitive:
         security_block += (
-            " SENSITIVE ACTION HOLD: Before sending emails/messages, permanently deleting files, "
-            "submitting payments, or changing security settings, briefly pause and ask the user for spoken confirmation."
+            " CONFIRMATION GATE: Moving/sorting files, opening system settings or uninstall screens, "
+            "destructive shortcuts (Delete/Alt+F4), and interacting with banking/password/payment windows "
+            "require user confirmation first. When a tool returns blocked='confirmation_required', ask the user "
+            "briefly and only retry with confirmed=true AFTER the user agrees (or wait for them to tap Approve in Task History)."
         )
 
     pace = {"fast": "FAST", "deliberate": "DELIBERATE"}.get(speed_mode.lower(), "BALANCED")
@@ -404,6 +428,7 @@ class GliderLiveAgent(QObject):
     session_stopped = Signal()
     log_event = Signal(str)
     stats_changed = Signal(dict)
+    history_changed = Signal(list)
 
     def __init__(
         self,
@@ -412,7 +437,7 @@ class GliderLiveAgent(QObject):
         share_screen: bool = True,
         teaching_mode: bool = False,
         thinking_mode: bool = False,
-        confirm_sensitive: bool = False,
+        confirm_sensitive: bool = True,
         stream_mode: str = "auto",
         speed_mode: str = "balanced",
         voice_name: str = "Puck",
@@ -452,17 +477,220 @@ class GliderLiveAgent(QObject):
         self._reconnects = 0
         self._last_sent_img = None
         self._last_sent_t = 0.0
+        self._history_lock = threading.Lock()
+        self._history_seq = 0
         self._action_history: List[Dict[str, Any]] = []
+        self._pending_actions: Dict[int, Dict[str, Any]] = {}
         self._capture_fail_streak = 0
         self._mic_muted = False
         self._is_typing_now = False
         self._double_esc = DoubleEscDetector(0.65)
         self._session_start_t = 0.0
 
-    def _record_history(self, tool: str, status: str) -> None:
-        self._action_history.append({"t": time.strftime("%H:%M:%S"), "tool": tool, "status": status})
-        if len(self._action_history) > 30:
-            del self._action_history[:-30]
+    def _normalize_status(self, status: str) -> str:
+        s = (status or "").strip().lower()
+        if s in ("ok", "done", "completed", "verified", "success"):
+            return "completed"
+        if s in ("pending", "waiting"):
+            return "pending"
+        if s in ("cancelled", "canceled", "dismissed"):
+            return "cancelled"
+        return "failed"
+
+    def _summarize_tool(self, name: str, args: Dict[str, Any], sensitive: bool) -> str:
+        if sensitive:
+            return "[redacted:sensitive_window]"
+        if name == "file_action":
+            act = str(args.get("action", "")).strip()
+            path = str(args.get("path", "")).strip()
+            dest = str(args.get("dest", "")).strip()
+            pat = str(args.get("pattern", "")).strip()
+            parts = [act, path]
+            if pat and pat != "*":
+                parts.append(pat)
+            if dest:
+                parts.append(f"-> {dest}")
+            return " ".join(p for p in parts if p)[:64]
+        if name == "click_target":
+            return str(args.get("description", ""))[:64]
+        if name == "verify_action":
+            return str(args.get("expectation", ""))[:64]
+        if name == "type_text":
+            return f"\"{str(args.get('text', ''))[:48]}\""
+        if name == "open_app":
+            return str(args.get("appName", ""))[:48]
+        if name == "open_url":
+            return str(args.get("url", ""))[:56]
+        if name == "hotkey":
+            return "+".join(str(k) for k in (args.get("keys") or []))[:40]
+        if name == "system_control":
+            act = str(args.get("action", "")).strip()
+            val = str(args.get("value", "")).strip()
+            return f"{act} {val}".strip()[:48]
+        if name in ("draw_mouse", "draw_overlay"):
+            return str(args.get("shape", ""))[:40]
+        if name == "draw_text":
+            return str(args.get("text", ""))[:40]
+        return ""
+
+    def _record_history(
+        self,
+        tool: str,
+        status: str,
+        detail: str = "",
+        undoable: bool = False,
+    ) -> int:
+        with self._history_lock:
+            self._history_seq += 1
+            entry_id = self._history_seq
+            self._action_history.append({
+                "id": entry_id,
+                "t": time.strftime("%H:%M:%S"),
+                "tool": tool,
+                "detail": detail[:72],
+                "status": self._normalize_status(status),
+                "undoable": bool(undoable),
+            })
+            if len(self._action_history) > 40:
+                del self._action_history[:-40]
+            snapshot = [dict(e) for e in self._action_history]
+        self.history_changed.emit(snapshot)
+        return entry_id
+
+    def _update_history_entry(
+        self,
+        entry_id: int,
+        status: str,
+        detail: Optional[str] = None,
+        undoable: Optional[bool] = None,
+    ) -> None:
+        with self._history_lock:
+            for item in self._action_history:
+                if item.get("id") == entry_id:
+                    item["status"] = self._normalize_status(status)
+                    if detail is not None:
+                        item["detail"] = detail[:72]
+                    if undoable is not None:
+                        item["undoable"] = bool(undoable)
+                    break
+            snapshot = [dict(e) for e in self._action_history]
+        self.history_changed.emit(snapshot)
+
+    def get_history(self) -> List[Dict[str, Any]]:
+        with self._history_lock:
+            return [dict(e) for e in self._action_history]
+
+    def clear_history(self) -> None:
+        with self._history_lock:
+            self._action_history.clear()
+            self._pending_actions.clear()
+        self.history_changed.emit([])
+
+    def _confirmation_reason(self, name: str, args: Dict[str, Any], sensitive: bool) -> Optional[str]:
+        if not self.confirm_sensitive:
+            return None
+        if sensitive and name in ("click_target", "click", "double_click", "type_text", "hotkey"):
+            return f"Sensitive window action ({name})"
+        if name == "file_action":
+            act = str(args.get("action", "")).strip().lower()
+            if act in ("move", "sort_by_type"):
+                summary = self._summarize_tool(name, args, False)
+                return f"Confirm file {summary}"
+        if name == "open_app":
+            raw_app = str(args.get("appName", "")).strip()
+            low = raw_app.lower()
+            if low in ("installed apps", "uninstall", "settings", "control panel", "apps") or "uninstall" in low or "settings" in low:
+                return f"Open system settings/uninstall: {raw_app[:40]}"
+        if name == "hotkey":
+            keys = [str(k).lower() for k in (args.get("keys") or [])]
+            if "delete" in keys or "del" in keys or ("alt" in keys and "f4" in keys):
+                return f"Destructive shortcut: {'+'.join(keys)}"
+        return None
+
+    def _consume_matching_pending(self, name: str) -> Optional[int]:
+        """Allows confirmed=True only if a matching pending gate existed >= 0.5s earlier."""
+        now = time.monotonic()
+        with self._history_lock:
+            for pid, pinfo in list(self._pending_actions.items()):
+                if pinfo.get("name") == name and (now - float(pinfo.get("ts", now))) >= 0.5:
+                    self._pending_actions.pop(pid, None)
+                    return pid
+        return None
+
+    def _queue_pending_action(self, name: str, args: Dict[str, Any], reason: str, sensitive: bool) -> Dict[str, Any]:
+        detail = "[redacted:sensitive_window]" if sensitive else reason
+        pid = self._record_history(name, "pending", detail=detail, undoable=False)
+        with self._history_lock:
+            self._pending_actions[pid] = {
+                "name": name,
+                "args": dict(args),
+                "summary": reason,
+                "sensitive": sensitive,
+                "ts": time.monotonic(),
+            }
+        self._log(f"CONFIRM GATE -> pending #{pid}: {detail}")
+        self.bubble_changed.emit("Confirm action?")
+        return {
+            "blocked": "confirmation_required",
+            "pendingId": pid,
+            "summary": detail,
+            "sensitiveScreen": sensitive,
+            "hint": "Ask the user to confirm this action first. Only retry with confirmed=true AFTER the user agrees, or wait for them to tap Approve in Task History.",
+        }
+
+    def approve_pending(self, entry_id: int) -> None:
+        with self._history_lock:
+            pinfo = self._pending_actions.pop(entry_id, None)
+        if pinfo is None:
+            return
+        name = str(pinfo["name"])
+        args = dict(pinfo["args"])
+        args["confirmed"] = True
+        sensitive = bool(pinfo.get("sensitive", False))
+
+        def _worker() -> None:
+            result = self._execute_tool(name, args)
+            is_err = isinstance(result, dict) and ("error" in result or "blocked" in result or result.get("verified") is False)
+            undoable = name == "file_action" and isinstance(result, dict) and result.get("undoAvailable", 0) > 0
+            detail = self._summarize_tool(name, args, sensitive)
+            if isinstance(result, dict) and result.get("observed"):
+                detail = f"{detail} — {result['observed']}"
+            self._update_history_entry(entry_id, "failed" if is_err else "completed", detail=detail, undoable=undoable)
+            self._force_frame.set()
+            if self.is_running:
+                status_word = "failed" if is_err else "completed"
+                self.send_text(f"User approved pending action #{entry_id} ({name}). Result: {status_word}.")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def dismiss_pending(self, entry_id: int) -> None:
+        with self._history_lock:
+            pinfo = self._pending_actions.pop(entry_id, None)
+        if pinfo is not None:
+            self._update_history_entry(entry_id, "cancelled")
+            self._log(f"CONFIRM GATE -> cancelled #{entry_id}")
+            if self.is_running:
+                self.send_text(f"User cancelled pending action #{entry_id} ({pinfo.get('name', '')}).")
+
+    def undo_last(self) -> Dict[str, Any]:
+        file_res = self.actions.undo_last_file_move()
+        if file_res.get("status") == "undone_move":
+            label = str(file_res.get("label", "file move"))
+            cnt = int(file_res.get("restoredCount", 1))
+            self.bubble_changed.emit(f"Undo: {cnt} file(s)")
+            self._record_history("undo", "completed", detail=f"restored {cnt} ({label})")
+            self._force_frame.set()
+            return file_res
+        if file_res.get("error"):
+            self._record_history("undo", "failed", detail=str(file_res.get("error")))
+            return file_res
+        if self.is_running:
+            self.actions.hotkey(["ctrl", "z"])
+            self.bubble_changed.emit("Undo (Ctrl+Z)")
+            self._record_history("undo", "completed", detail="sent Ctrl+Z")
+            self._force_frame.set()
+            return {"status": "sent_ctrl_z"}
+        return {"status": "nothing_to_undo"}
 
     def set_mic_muted(self, muted: bool) -> None:
         self._mic_muted = bool(muted)
@@ -728,32 +956,57 @@ class GliderLiveAgent(QObject):
                     else:
                         self._log(f"TOOL -> {name}({json.dumps(args, ensure_ascii=False)[:110]})")
 
-                    if sensitive and self.confirm_sensitive and name in ("click_target", "click", "double_click", "type_text", "hotkey"):
-                        result: Dict[str, Any] = {
-                            "blocked": "sensitive_screen_confirmation_required",
-                            "sensitiveScreen": True,
-                            "hint": "A banking/password/payment window is active. Briefly ask the user to confirm before interacting.",
-                        }
+                    confirm_reason = self._confirmation_reason(name, args, sensitive)
+                    matched_pending_id: Optional[int] = None
+                    gated = False
+                    if confirm_reason is not None:
+                        if bool(args.get("confirmed", False)):
+                            matched_pending_id = self._consume_matching_pending(name)
+                            if matched_pending_id is None:
+                                gated = True
+                        else:
+                            gated = True
+
+                    if gated and confirm_reason is not None:
+                        result: Dict[str, Any] = self._queue_pending_action(name, args, confirm_reason, sensitive)
                     else:
                         result = await asyncio.to_thread(self._execute_tool, name, args)
                         if sensitive and isinstance(result, dict):
                             result["sensitiveScreen"] = True
 
-                    is_err = isinstance(result, dict) and ("error" in result or "blocked" in result)
-                    if is_err:
+                    is_verified_false = isinstance(result, dict) and result.get("verified") is False
+                    is_err = isinstance(result, dict) and ("error" in result or "blocked" in result or is_verified_false)
+                    if is_err and not gated:
                         self._tools_failed += 1
-                        self._record_history(name, "fail")
-                    else:
-                        self._record_history(name, "ok")
+                    detail = self._summarize_tool(name, args, sensitive)
+                    if isinstance(result, dict) and not sensitive:
+                        obs = str(result.get("observed") or "").strip()
+                        if obs:
+                            detail = f"{detail} — {obs}" if detail else obs
+                        elif "screenChanged" in result and name in ("click_target", "type_text", "draw_mouse", "draw_text"):
+                            detail = f"{detail} ({'changed' if result['screenChanged'] else 'no change'})".strip()
+                    undoable = (
+                        not gated
+                        and name == "file_action"
+                        and isinstance(result, dict)
+                        and int(result.get("undoAvailable", 0)) > 0
+                    )
+                    if not gated:
+                        status_str = "failed" if is_err else "completed"
+                        if matched_pending_id is not None:
+                            self._update_history_entry(matched_pending_id, status_str, detail=detail, undoable=undoable)
+                        else:
+                            self._record_history(name, status_str, detail=detail, undoable=undoable)
                     self._emit_stats()
                     if sensitive:
                         self._log(f"RESULT <- {name}: {'fail' if is_err else 'ok'} [redacted:sensitive_window]")
                     else:
                         self._log(f"RESULT <- {name}: {json.dumps(result, ensure_ascii=False)[:150]}")
 
-                    if self.share_screen and not sensitive and name in (
+                    if self.share_screen and not sensitive and not gated and name in (
                         "click_target", "click", "double_click", "drag", "scroll",
                         "type_text", "hotkey", "open_app", "open_url", "focus_window",
+                        "draw_mouse", "draw_text", "file_action",
                     ):
                         try:
                             await self._send_screen_frame(ws, force=True)
@@ -928,26 +1181,50 @@ class GliderLiveAgent(QObject):
                 self.bubble_changed.emit(f"Files: {str(args.get('action', ''))[:14]}")
                 self._force_frame.set()
                 return res
+            if name == "verify_action":
+                expectation = str(args.get("expectation", "")).strip()
+                if not expectation:
+                    return {"error": "empty_expectation"}
+                if self.actions.is_sensitive_window():
+                    return {"error": "redacted_sensitive_window", "sensitiveScreen": True}
+                self.bubble_changed.emit("Verifying...")
+                img = self.actions.capture_image()
+                ok, observed, engine = verify_screen(self.api_key, img, expectation)
+                self._log(f"VERIFY ({'OK' if ok else 'FAIL'}): {expectation[:50]} -> {observed[:80]}")
+                return {
+                    "status": "verified" if ok else "not_verified",
+                    "verified": ok,
+                    "expectation": expectation,
+                    "observed": observed,
+                    "engine": engine,
+                }
             if name == "system_control":
                 act = str(args.get("action", "")).strip().lower()
                 val = str(args.get("value", "")).strip()
                 if act == "list_plugins":
                     return {"status": "ok", "plugins": list_plugins()}
                 if act == "history":
+                    entries = self.get_history()
                     return {
                         "status": "ok",
                         "total": self._tools_called,
                         "failed": self._tools_failed,
+                        "pending": sum(1 for e in entries if e.get("status") == "pending"),
+                        "undoAvailable": self.actions.undo_stack_count(),
                         "reconnects": self._reconnects,
                         "connectMs": self._connect_ms,
                         "responseMs": self._resp_ms,
                         "framesSkipped": self._frames_skipped,
-                        "recent": list(self._action_history[-15:]),
+                        "recent": entries[-15:],
                     }
                 if act == "undo":
                     file_res = self.actions.undo_last_file_move()
                     if file_res.get("status") == "undone_move":
-                        self.bubble_changed.emit("Undo file move")
+                        cnt = int(file_res.get("restoredCount", 1))
+                        self.bubble_changed.emit(f"Undo: {cnt} file(s)")
+                        self._force_frame.set()
+                        return file_res
+                    if file_res.get("error"):
                         return file_res
                     self.actions.hotkey(["ctrl", "z"])
                     self.bubble_changed.emit("Undo (Ctrl+Z)")
@@ -1030,13 +1307,28 @@ class GliderLiveAgent(QObject):
             if name == "type_text":
                 txt = str(args.get("text", ""))
                 self.bubble_changed.emit(txt[:24])
+                before_img = None
+                try:
+                    before_img = self.actions.capture_image()
+                except Exception:
+                    pass
                 self._is_typing_now = True
                 try:
                     res = self.actions.type_text(txt, bool(args.get("pressEnter", False)))
                 finally:
                     self._is_typing_now = False
+                out_t: Dict[str, Any] = {"result": res}
+                if before_img is not None:
+                    try:
+                        time.sleep(0.14)
+                        after_img = self.actions.capture_image()
+                        diff = compute_frame_diff(before_img, after_img)
+                        out_t["screenChanged"] = diff >= 0.45
+                        out_t["diffScore"] = round(diff, 2)
+                    except Exception:
+                        pass
                 self._force_frame.set()
-                return {"result": res}
+                return out_t
             if name == "hotkey":
                 combo = self.actions.hotkey(list(args.get("keys") or []))
                 self.bubble_changed.emit(combo)
@@ -1075,14 +1367,30 @@ class GliderLiveAgent(QObject):
                 self.error_occurred.emit(err_str)
             return {"error": err_str}
 
+    def _visual_diff_fields(self, before_img) -> Dict[str, Any]:
+        if before_img is None:
+            return {}
+        try:
+            time.sleep(0.14)
+            after_img = self.actions.capture_image()
+            diff = compute_frame_diff(before_img, after_img)
+            return {"screenChanged": diff >= 0.45, "diffScore": round(diff, 2)}
+        except Exception:
+            return {}
+
     def _handle_draw_text(self, args: Dict[str, Any]) -> Dict[str, Any]:
         text = str(args.get("text", "")).strip()
         if not text:
             return {"error": "empty_text"}
+        before_img = None
+        try:
+            before_img = self.actions.capture_image()
+        except Exception:
+            pass
         bounds = None
-        if "x" not in args and "y" not in args:
+        if "x" not in args and "y" not in args and before_img is not None:
             try:
-                bounds = detect_canvas_bounds(self.api_key, self.actions.capture_image())
+                bounds = detect_canvas_bounds(self.api_key, before_img)
             except Exception:
                 bounds = None
         if bounds is not None:
@@ -1104,20 +1412,29 @@ class GliderLiveAgent(QObject):
             is_cancelled=self._stop_event.is_set,
         )
         self._force_frame.set()
-        return {"status": "written", "text": text, "strokesCompleted": done}
+        res: Dict[str, Any] = {"status": "written", "text": text, "strokesCompleted": done}
+        res.update(self._visual_diff_fields(before_img))
+        return res
 
     def _handle_draw_mouse(self, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_shape = str(args.get("shape", "")).strip()
         raw_pts = args.get("points") or []
+        before_img = None
+        try:
+            before_img = self.actions.capture_image()
+        except Exception:
+            pass
         if not raw_shape and isinstance(raw_pts, list) and len(raw_pts) >= 2:
             pts = [self.actions.norm_to_px(float(p["x"]), float(p["y"])) for p in raw_pts if isinstance(p, dict) and "x" in p and "y" in p]
             done = self.actions.draw_strokes([drawing_plugin.smooth_stroke(pts, 3)], is_cancelled=self._stop_event.is_set)
-            return {"status": "drawn_path", "strokes": done}
+            out_p: Dict[str, Any] = {"status": "drawn_path", "strokes": done}
+            out_p.update(self._visual_diff_fields(before_img))
+            return out_p
 
         bounds = None
-        if "x" not in args and "y" not in args:
+        if "x" not in args and "y" not in args and before_img is not None:
             try:
-                bounds = detect_canvas_bounds(self.api_key, self.actions.capture_image())
+                bounds = detect_canvas_bounds(self.api_key, before_img)
             except Exception:
                 bounds = None
 
@@ -1167,7 +1484,9 @@ class GliderLiveAgent(QObject):
             is_cancelled=self._stop_event.is_set,
         )
         self._force_frame.set()
-        return {"status": "drawn", "source": source, "strokesCompleted": done, "canvasFound": bounds is not None}
+        res: Dict[str, Any] = {"status": "drawn", "source": source, "strokesCompleted": done, "canvasFound": bounds is not None}
+        res.update(self._visual_diff_fields(before_img))
+        return res
 
     def _handle_draw_overlay(self, args: Dict[str, Any]) -> bool:
         kind = str(args.get("shape", "")).strip().lower()

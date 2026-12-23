@@ -23,6 +23,9 @@ import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -35,18 +38,44 @@ import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * High-speed background Foreground Service for Glider powered by `models/gemini-live-1`
- * with native background Thinking Mode (`thinkingLevel = LOW`, `NON_BLOCKING` tools):
- * - Continuous 640px JPEG live screen feed (RAM-only, zero retention) + instant post-action frame push.
- * - Every UI action automatically returns the fresh multi-window accessibility UI tree inside its toolResponse,
- *   eliminating extra round-trips so multi-step tasks (YouTube, WhatsApp, Settings, etc.) finish rapidly.
- * - Built-in parametric + AI vector drawing via `draw_touch` and visual annotations via `draw_shape`.
+ * High-speed background Foreground Service for Glider powered by `models/gemini-4-live`
+ * with fast synchronous BLOCKING mode (fallback `models/gemini-live-1`):
+ * - Continuous 720px JPEG live screen feed (RAM-only, zero retention) + instant post-action frame push.
+ * - Permission-based confirmation gate (uninstall, app_info, system settings, sensitive packages).
+ * - Fast single-pass visual action verification (`verify_action`) + before/after screen change checks.
+ * - Structured Task History (completed / failed / pending / cancelled with timestamps) + undo stack.
  */
 class GliderAgentService : Service() {
+
+    data class HistoryEntry(
+        val id: Int,
+        val time: String,
+        val tool: String,
+        val detail: String,
+        val status: String,
+        val undoable: Boolean = false,
+    )
+
+    private data class PendingAction(
+        val id: Int,
+        val name: String,
+        val args: JSONObject,
+        val summary: String,
+        val sensitive: Boolean,
+        val createdAtMs: Long,
+    )
+
+    private sealed class UndoItem(val label: String) {
+        class Volume(val previous: Int) : UndoItem("Restore volume")
+        class Clipboard(val previous: String) : UndoItem("Restore clipboard")
+    }
 
     companion object {
         private const val TAG = "GliderService"
@@ -54,15 +83,20 @@ class GliderAgentService : Service() {
         const val ACTION_STOP = "com.glider.agent.ACTION_STOP"
         const val ACTION_SEND_TEXT = "com.glider.agent.ACTION_SEND_TEXT"
         const val ACTION_TOGGLE_MUTE = "com.glider.agent.ACTION_TOGGLE_MUTE"
+        const val ACTION_APPROVE_PENDING = "com.glider.agent.ACTION_APPROVE_PENDING"
+        const val ACTION_DISMISS_PENDING = "com.glider.agent.ACTION_DISMISS_PENDING"
+        const val ACTION_UNDO_LAST = "com.glider.agent.ACTION_UNDO_LAST"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_SPEAK_REPLIES = "speak_replies"
         const val EXTRA_SHARE_SCREEN = "share_screen"
         const val EXTRA_PLANNING = "planning"
         const val EXTRA_TEACHING_MODE = "teaching_mode"
+        const val EXTRA_CONFIRM_SENSITIVE = "confirm_sensitive"
         const val EXTRA_SPEED_MODE = "speed_mode"
         const val EXTRA_CUSTOM_INSTRUCTIONS = "custom_instructions"
         const val EXTRA_TEXT_COMMAND = "text_command"
+        const val EXTRA_PENDING_ID = "pending_id"
 
         private const val CHANNEL_ID = "glider_live_channel"
         private const val NOTIF_ID = 1001
@@ -74,11 +108,90 @@ class GliderAgentService : Service() {
         @Volatile
         var micMuted: Boolean = false
             private set
+
+        @Volatile
+        var onHistoryChanged: (() -> Unit)? = null
+
+        private val historyLock = Any()
+        private var historySeq = 0
+        private val taskHistory = ArrayDeque<HistoryEntry>()
+        private val pendingActions = LinkedHashMap<Int, PendingAction>()
+        private val undoStack = ArrayDeque<UndoItem>()
+        private val uiHandler = Handler(Looper.getMainLooper())
+
+        private fun nowClock(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+        private fun notifyHistoryChanged() {
+            uiHandler.post { onHistoryChanged?.invoke() }
+        }
+
+        fun getTaskHistory(): List<HistoryEntry> = synchronized(historyLock) { taskHistory.toList() }
+
+        fun getPendingEntry(): HistoryEntry? = synchronized(historyLock) {
+            taskHistory.lastOrNull { it.status == "pending" && pendingActions.containsKey(it.id) }
+        }
+
+        fun undoCount(): Int = synchronized(historyLock) { undoStack.size }
+
+        fun clearTaskHistory() {
+            synchronized(historyLock) {
+                taskHistory.clear()
+                pendingActions.clear()
+            }
+            notifyHistoryChanged()
+        }
+
+        private fun addHistory(tool: String, status: String, detail: String, undoable: Boolean = false): Int {
+            val id: Int
+            synchronized(historyLock) {
+                historySeq++
+                id = historySeq
+                taskHistory.addLast(HistoryEntry(id, nowClock(), tool, detail.take(72), status, undoable))
+                while (taskHistory.size > 40) taskHistory.removeFirst()
+            }
+            notifyHistoryChanged()
+            return id
+        }
+
+        private fun updateHistory(id: Int, status: String, detail: String? = null, undoable: Boolean? = null) {
+            synchronized(historyLock) {
+                val idx = taskHistory.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    val cur = taskHistory.elementAt(idx)
+                    val list = taskHistory.toMutableList()
+                    list[idx] = cur.copy(
+                        status = status,
+                        detail = (detail ?: cur.detail).take(72),
+                        undoable = undoable ?: cur.undoable,
+                    )
+                    taskHistory.clear()
+                    list.forEach { taskHistory.addLast(it) }
+                }
+            }
+            notifyHistoryChanged()
+        }
+
+        private fun historyAsJsonArray(): JSONArray {
+            val arr = JSONArray()
+            getTaskHistory().takeLast(15).forEach { e ->
+                arr.put(
+                    JSONObject()
+                        .put("id", e.id)
+                        .put("t", e.time)
+                        .put("tool", e.tool)
+                        .put("detail", e.detail)
+                        .put("status", e.status)
+                        .put("undoable", e.undoable)
+                )
+            }
+            return arr
+        }
     }
 
     private var speakReplies = true
     private var shareScreenImages = true
     private var teachingMode = false
+    private var confirmSensitive = true
     private var speedMode = "balanced"
     private var customInstructions = ""
 
@@ -118,19 +231,6 @@ class GliderAgentService : Service() {
     private var failedActions = 0
     @Volatile
     private var projectionStarted = false
-    private val actionHistory = ArrayDeque<JSONObject>()
-
-    private fun recordHistory(tool: String, status: String) {
-        synchronized(actionHistory) {
-            actionHistory.addLast(
-                JSONObject()
-                    .put("t", System.currentTimeMillis() / 1000L)
-                    .put("tool", tool)
-                    .put("status", status)
-            )
-            while (actionHistory.size > 25) actionHistory.removeFirst()
-        }
-    }
 
     private fun isSensitivePackage(pkg: String): Boolean {
         val low = pkg.lowercase()
@@ -141,6 +241,123 @@ class GliderAgentService : Service() {
         ).any { low.contains(it) }
     }
 
+    private fun summarizeTool(name: String, args: JSONObject, sensitive: Boolean): String {
+        if (sensitive) return "[redacted:sensitive]"
+        return when (name) {
+            "tap_target" -> args.optString("description", "").take(56)
+            "tap_text" -> args.optString("query", "").take(56)
+            "verify_action" -> args.optString("expectation", "").take(56)
+            "type_text" -> "\"${args.optString("text", "").take(44)}\""
+            "open_app" -> args.optString("appName", "").take(44)
+            "open_url" -> args.optString("url", "").take(52)
+            "navigate" -> "${args.optString("action", "")} ${args.optString("appName", "")}".trim().take(48)
+            "system_control" -> "${args.optString("action", "")} ${args.optString("value", "")}".trim().take(48)
+            "draw_touch", "draw_shape" -> args.optString("shape", "").take(40)
+            "draw_text" -> args.optString("text", "").take(40)
+            else -> ""
+        }
+    }
+
+    private fun confirmationReason(name: String, args: JSONObject, sensitive: Boolean): String? {
+        if (!confirmSensitive) return null
+        if (sensitive && name in setOf("tap", "tap_text", "tap_target", "type_text", "gesture", "swipe_drag")) {
+            return "Sensitive app action ($name)"
+        }
+        if (name == "navigate") {
+            val act = args.optString("action", "").lowercase().trim()
+            if (act in setOf("uninstall", "app_info")) {
+                val app = args.optString("appName", "").trim()
+                return "${act.replace('_', ' ')}: $app".take(64)
+            }
+        }
+        if (name == "system_control") {
+            val act = args.optString("action", "").lowercase().trim()
+            if (act in setOf("wifi_settings", "bluetooth_settings", "display_settings")) {
+                return "Open system setting: $act"
+            }
+        }
+        return null
+    }
+
+    private fun consumeMatchingPending(name: String): Int? {
+        val now = System.currentTimeMillis()
+        synchronized(historyLock) {
+            val match = pendingActions.values.firstOrNull { it.name == name && (now - it.createdAtMs) >= 500L }
+            if (match != null) {
+                pendingActions.remove(match.id)
+                return match.id
+            }
+        }
+        return null
+    }
+
+    private fun queuePendingAction(name: String, args: JSONObject, reason: String, sensitive: Boolean): JSONObject {
+        val detail = if (sensitive) "[redacted:sensitive]" else reason
+        val id = addHistory(name, "pending", detail, undoable = false)
+        synchronized(historyLock) {
+            pendingActions[id] = PendingAction(id, name, JSONObject(args.toString()), reason, sensitive, System.currentTimeMillis())
+        }
+        overlay?.showBubble("Confirm action?")
+        return JSONObject()
+            .put("blocked", "confirmation_required")
+            .put("pendingId", id)
+            .put("summary", detail)
+            .put("sensitiveScreen", sensitive)
+            .put(
+                "hint",
+                "Ask the user to confirm first. Only call again with confirmed=true AFTER the user agrees, or let them tap Approve in Task History."
+            )
+    }
+
+    private fun performUndo(context: Context): JSONObject {
+        val item = synchronized(historyLock) { undoStack.removeLastOrNull() }
+        if (item != null) {
+            return when (item) {
+                is UndoItem.Volume -> {
+                    val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, item.previous.coerceIn(0, max), AudioManager.FLAG_SHOW_UI)
+                    JSONObject().put("status", "undone").put("action", "volume_restored").put("level", item.previous)
+                }
+                is UndoItem.Clipboard -> {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Glider", item.previous))
+                    JSONObject().put("status", "undone").put("action", "clipboard_restored")
+                }
+            }
+        }
+        val acc = GliderAccessibilityService.instance
+        if (acc != null) {
+            acc.pressBack()
+            return JSONObject().put("status", "pressed_back")
+        }
+        return JSONObject().put("status", "nothing_to_undo")
+    }
+
+    private fun runPendingApproval(pendingId: Int) {
+        val pending = synchronized(historyLock) { pendingActions.remove(pendingId) } ?: return
+        val approvedArgs = JSONObject(pending.args.toString()).put("confirmed", true)
+        val task = Runnable {
+            val out = executeApprovedDirectly(pending.name, approvedArgs, pending.sensitive)
+            val failed = out.has("error") || out.has("blocked") || (out.has("verified") && !out.optBoolean("verified", true))
+            val detail = summarizeTool(pending.name, approvedArgs, pending.sensitive)
+            updateHistory(pendingId, if (failed) "failed" else "completed", detail = detail)
+            if (isRunning) {
+                geminiClient?.sendTextMessage(
+                    "User approved pending action #$pendingId (${pending.name}). Result: ${if (failed) "failed" else "completed"}."
+                )
+            } else {
+                mainHandler.post { if (!isRunning) stopSelf() }
+            }
+        }
+        val exec = actionExecutor
+        if (exec != null && !exec.isShutdown) {
+            exec.execute(task)
+        } else {
+            Thread(task, "GliderApprove-$pendingId").start()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -148,6 +365,37 @@ class GliderAgentService : Service() {
             ACTION_STOP -> {
                 stopEverything()
                 stopSelf()
+            }
+            ACTION_UNDO_LAST -> {
+                val res = performUndo(this)
+                val ok = !res.has("error") && res.optString("status") != "nothing_to_undo"
+                if (res.optString("status") != "nothing_to_undo") {
+                    addHistory("undo", if (ok) "completed" else "failed", res.optString("action", res.optString("status")))
+                }
+                showToast(
+                    when (res.optString("status")) {
+                        "undone" -> "Undid: ${res.optString("action")}"
+                        "pressed_back" -> "Navigated back"
+                        else -> "Nothing to undo"
+                    }
+                )
+                if (!isRunning) stopSelf()
+            }
+            ACTION_APPROVE_PENDING -> {
+                val pid = intent.getIntExtra(EXTRA_PENDING_ID, -1)
+                if (pid > 0) runPendingApproval(pid)
+                else if (!isRunning) stopSelf()
+            }
+            ACTION_DISMISS_PENDING -> {
+                val pid = intent.getIntExtra(EXTRA_PENDING_ID, -1)
+                val removed = synchronized(historyLock) { pendingActions.remove(pid) }
+                if (removed != null) {
+                    updateHistory(pid, "cancelled")
+                    if (isRunning) {
+                        geminiClient?.sendTextMessage("User cancelled pending action #$pid (${removed.name}).")
+                    }
+                }
+                if (!isRunning) stopSelf()
             }
             ACTION_TOGGLE_MUTE -> {
                 micMuted = !micMuted
@@ -167,6 +415,7 @@ class GliderAgentService : Service() {
                 speakReplies = intent.getBooleanExtra(EXTRA_SPEAK_REPLIES, true)
                 shareScreenImages = intent.getBooleanExtra(EXTRA_SHARE_SCREEN, true)
                 teachingMode = intent.getBooleanExtra(EXTRA_TEACHING_MODE, false)
+                confirmSensitive = intent.getBooleanExtra(EXTRA_CONFIRM_SENSITIVE, true)
                 speedMode = intent.getStringExtra(EXTRA_SPEED_MODE) ?: "balanced"
                 customInstructions = intent.getStringExtra(EXTRA_CUSTOM_INSTRUCTIONS) ?: ""
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -256,6 +505,7 @@ class GliderAgentService : Service() {
             teachingMode = teachingMode,
             speedMode = speedMode,
             customInstructions = customInstructions,
+            confirmSensitive = confirmSensitive,
             listener = object : GeminiLiveClient.Listener {
                 override fun onSocketOpen(usingModel: String) {
                     if (!isRunning) return
@@ -378,69 +628,164 @@ class GliderAgentService : Service() {
         response.put("screen", acc.getScreenTree(screenW, screenH, maxNodes = 65))
     }
 
+    private fun sigChanged(before: ByteArray?): Boolean? {
+        if (before == null) return null
+        val after = lastFrameSig ?: return null
+        if (before.size != after.size || before.isEmpty()) return null
+        var diffSum = 0
+        for (k in before.indices) {
+            diffSum += kotlin.math.abs((after[k].toInt() and 0xFF) - (before[k].toInt() and 0xFF))
+        }
+        return (diffSum / before.size) >= 2
+    }
+
+    private fun pushUndoSnapshot(action: String) {
+        try {
+            when (action) {
+                "volume_set", "volume_up", "volume_down", "volume_mute" -> {
+                    val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    synchronized(historyLock) {
+                        undoStack.addLast(UndoItem.Volume(cur))
+                        while (undoStack.size > 15) undoStack.removeFirst()
+                    }
+                }
+                "clipboard_set" -> {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val prev = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                    synchronized(historyLock) {
+                        undoStack.addLast(UndoItem.Clipboard(prev))
+                        while (undoStack.size > 15) undoStack.removeFirst()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun executeTool(callId: String, name: String, args: JSONObject) {
+        val activePkg = GliderAccessibilityService.instance?.getCurrentPackage().orEmpty()
+        val sensitive = activePkg.isNotEmpty() && isSensitivePackage(activePkg)
+        val confirmReason = confirmationReason(name, args, sensitive)
+        var matchedPendingId: Int? = null
+        var gated = false
+        if (confirmReason != null) {
+            if (args.optBoolean("confirmed", false)) {
+                matchedPendingId = consumeMatchingPending(name)
+                if (matchedPendingId == null) gated = true
+            } else {
+                gated = true
+            }
+        }
+
+        if (gated && confirmReason != null) {
+            totalActions++
+            val pendingResp = queuePendingAction(name, args, confirmReason, sensitive)
+            geminiClient?.sendToolResponse(callId, name, pendingResp)
+            return
+        }
+
+        val response = executeApprovedDirectly(name, args, sensitive)
+
+        totalActions++
+        val failed = response.has("error") || response.has("blocked") || (response.has("verified") && !response.optBoolean("verified", true))
+        if (failed) failedActions++
+        var detail = summarizeTool(name, args, sensitive)
+        if (!sensitive) {
+            val obs = response.optString("observed", "").trim()
+            if (obs.isNotEmpty()) {
+                detail = if (detail.isNotEmpty()) "$detail — $obs" else obs
+            } else if (response.has("screenChanged") && name in setOf("tap_target", "tap", "type_text", "draw_touch", "draw_text")) {
+                detail = "$detail (${if (response.optBoolean("screenChanged")) "changed" else "no change"})".trim()
+            }
+        }
+        val undoable = name == "system_control" &&
+            args.optString("action", "").lowercase().trim() in setOf("volume_set", "volume_up", "volume_down", "volume_mute", "clipboard_set") &&
+            !failed
+        val statusStr = if (failed) "failed" else "completed"
+        if (matchedPendingId != null) {
+            updateHistory(matchedPendingId, statusStr, detail = detail, undoable = undoable)
+        } else {
+            addHistory(name, statusStr, detail, undoable = undoable)
+        }
+        geminiClient?.sendToolResponse(callId, name, response)
+    }
+
+    private fun executeApprovedDirectly(name: String, args: JSONObject, sensitive: Boolean = false): JSONObject {
         val response = JSONObject()
 
-        // Non-blocking overlay drawing tools work even without Accessibility.
+        // Non-blocking overlay drawing, system plugins, and visual verification work without Accessibility.
         when (name) {
             "draw_shape" -> {
                 val ok = handleDrawShape(args)
-                response.put("status", if (ok) "drawn" else "invalid_shape")
-                geminiClient?.sendToolResponse(callId, name, response)
-                return
+                return response.put("status", if (ok) "drawn" else "invalid_shape")
             }
             "clear_drawings" -> {
                 overlay?.clearDrawings()
                 overlay?.showBubble("Cleared")
-                geminiClient?.sendToolResponse(callId, name, response.put("status", "cleared"))
-                return
+                return response.put("status", "cleared")
             }
             "restyle_drawings" -> {
                 val rawColor = args.optString("color", "#0088FF")
                 val parsed = GliderDrawOverlayView.parseColorOrDefault(rawColor)
                 overlay?.restyleDrawings(parsed)
                 overlay?.showBubble("Color: ${rawColor.take(12)}")
-                geminiClient?.sendToolResponse(callId, name, response.put("status", "restyled"))
-                return
+                return response.put("status", "restyled")
+            }
+            "verify_action" -> {
+                val expectation = args.optString("expectation", "").trim()
+                if (expectation.isEmpty()) return response.put("error", "empty_expectation")
+                if (sensitive) return response.put("error", "redacted_sensitive_window").put("sensitiveScreen", true)
+                val frame = latestJpegBytes
+                val client = sketchClient
+                if (frame == null || client == null) {
+                    return response.put("error", "no_screen_frame")
+                }
+                overlay?.showBubble("Verifying...")
+                val (verified, observed, err) = client.verifyScreen(frame, expectation)
+                return response
+                    .put("status", if (verified) "verified" else "not_verified")
+                    .put("verified", verified)
+                    .put("expectation", expectation)
+                    .put("observed", observed)
+                    .apply { if (err != null && observed.startsWith("verification_unavailable")) put("error", err) }
             }
             "system_control" -> {
-                val act = args.optString("action", "")
+                val act = args.optString("action", "").lowercase().trim()
                 val value = args.optString("value", "")
-                val out = if (act.lowercase().trim() == "history") {
-                    val (connMs, respMs) = geminiClient?.lastMetrics() ?: (0L to 0L)
-                    val recent = JSONArray()
-                    synchronized(actionHistory) {
-                        actionHistory.forEach { recent.put(it) }
+                val out = when (act) {
+                    "history" -> {
+                        val (connMs, respMs) = geminiClient?.lastMetrics() ?: (0L to 0L)
+                        val pendingCount = getTaskHistory().count { it.status == "pending" }
+                        JSONObject()
+                            .put("status", "ok")
+                            .put("total", totalActions)
+                            .put("failed", failedActions)
+                            .put("pending", pendingCount)
+                            .put("undoAvailable", undoCount())
+                            .put("framesSkipped", framesSkipped)
+                            .put("connectMs", connMs)
+                            .put("responseMs", respMs)
+                            .put("recent", historyAsJsonArray())
                     }
-                    JSONObject()
-                        .put("status", "ok")
-                        .put("total", totalActions)
-                        .put("failed", failedActions)
-                        .put("framesSkipped", framesSkipped)
-                        .put("connectMs", connMs)
-                        .put("responseMs", respMs)
-                        .put("recent", recent)
-                } else {
-                    GliderSystemPlugin.handleAction(this, act, value)
+                    "undo" -> performUndo(this)
+                    else -> {
+                        pushUndoSnapshot(act)
+                        GliderSystemPlugin.handleAction(this, act, value)
+                    }
                 }
                 overlay?.showBubble("Plugin: ${act.take(14)}")
-                geminiClient?.sendToolResponse(callId, name, out)
-                return
+                return out
             }
         }
 
         val acc = GliderAccessibilityService.instance
-        if (acc == null) {
-            geminiClient?.sendToolResponse(callId, name, JSONObject().put("error", "accessibility_disabled"))
-            return
-        }
+            ?: return response.put("error", "accessibility_disabled")
 
         if (teachingMode && name !in setOf("read_screen")) {
-            response
+            return response
                 .put("blocked", "teaching_mode")
                 .put("hint", "Teaching Mode is ON. Use draw_shape to circle/arrow the target button and explain.")
-            geminiClient?.sendToolResponse(callId, name, response)
-            return
         }
 
         try {
@@ -450,21 +795,26 @@ class GliderAgentService : Service() {
                     response.put("status", "ok").put("screen", acc.getScreenTree(screenW, screenH, maxNodes = 80))
                 }
                 "tap" -> {
+                    val beforeTree = acc.getScreenTree(screenW, screenH, maxNodes = 35)
                     val px = normToPxX(args.optDouble("x", 500.0))
                     val py = normToPxY(args.optDouble("y", 500.0))
                     overlay?.moveCursor(px.toInt(), py.toInt(), args.optString("label", "Tap"))
                     val ok = acc.tap(px, py)
                     response.put("status", if (ok) "ok" else "gesture_failed")
                     attachFreshScreen(acc, response, name)
+                    response.put("screenChanged", response.optString("screen", "") != beforeTree)
                 }
                 "tap_text" -> {
+                    val beforeTree = acc.getScreenTree(screenW, screenH, maxNodes = 35)
                     val q = args.optString("query", "")
                     overlay?.showBubble("Tap: ${q.take(22)}")
                     val res = acc.clickByText(q)
                     response.put("result", res)
                     attachFreshScreen(acc, response, name)
+                    response.put("screenChanged", response.optString("screen", "") != beforeTree)
                 }
                 "tap_target" -> {
+                    val beforeTree = acc.getScreenTree(screenW, screenH, maxNodes = 35)
                     val desc = args.optString("description", "").trim()
                     overlay?.showBubble("Find: ${desc.take(18)}")
                     // 1) Instant 0ms Android Accessibility UI tree match first (exact pixels, zero API lag!)
@@ -472,6 +822,7 @@ class GliderAgentService : Service() {
                     if (quick.startsWith("clicked:") || quick.startsWith("tapped:")) {
                         response.put("status", "ok").put("via", "accessibility").put("result", quick)
                         attachFreshScreen(acc, response, name)
+                        response.put("screenChanged", response.optString("screen", "") != beforeTree)
                     } else {
                         // 2) Fast single-pass vision fallback (thinkingBudget=0) for unlabeled icons
                         val frame = latestJpegBytes
@@ -489,10 +840,13 @@ class GliderAgentService : Service() {
                                 .put("via", "vision")
                                 .put("target", hit.label)
                             attachFreshScreen(acc, response, name)
+                            response.put("screenChanged", response.optString("screen", "") != beforeTree)
                         }
                     }
                 }
                 "type_text" -> {
+                    val beforeTree = acc.getScreenTree(screenW, screenH, maxNodes = 35)
+                    val sigBefore = lastFrameSig?.copyOf()
                     val txt = args.optString("text", "")
                     val target = args.optString("targetQuery", "")
                     val submit = args.optBoolean("submit", false)
@@ -500,6 +854,9 @@ class GliderAgentService : Service() {
                     val res = acc.typeInto(txt, target, submit)
                     response.put("result", res)
                     attachFreshScreen(acc, response, name)
+                    val treeChanged = response.optString("screen", "") != beforeTree
+                    val visChanged = sigChanged(sigBefore) == true
+                    response.put("screenChanged", treeChanged || visChanged)
                 }
                 "scroll" -> {
                     val dir = args.optString("direction", "down")
@@ -580,8 +937,20 @@ class GliderAgentService : Service() {
                         else -> response.put("error", "unknown_nav_action:$action")
                     }
                 }
-                "draw_touch" -> handleDrawTouch(acc, args, response)
-                "draw_text" -> handleDrawText(acc, args, response)
+                "draw_touch" -> {
+                    val sigBefore = lastFrameSig?.copyOf()
+                    handleDrawTouch(acc, args, response)
+                    forceNextFrame = true
+                    try { Thread.sleep(260L) } catch (_: InterruptedException) {}
+                    sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
+                }
+                "draw_text" -> {
+                    val sigBefore = lastFrameSig?.copyOf()
+                    handleDrawText(acc, args, response)
+                    forceNextFrame = true
+                    try { Thread.sleep(260L) } catch (_: InterruptedException) {}
+                    sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
+                }
                 else -> response.put("error", "unknown_tool:$name")
             }
         } catch (e: Exception) {
@@ -589,15 +958,10 @@ class GliderAgentService : Service() {
             response.put("error", e.message ?: "action_failed")
         }
 
-        totalActions++
-        val activePkg = acc.getCurrentPackage()
-        if (isSensitivePackage(activePkg)) {
+        if (sensitive || isSensitivePackage(acc.getCurrentPackage())) {
             response.put("sensitiveScreen", true)
         }
-        val failed = response.has("error") || response.has("blocked")
-        if (failed) failedActions++
-        recordHistory(name, if (failed) "fail" else "ok")
-        geminiClient?.sendToolResponse(callId, name, response)
+        return response
     }
 
     private fun handleDrawText(acc: GliderAccessibilityService, args: JSONObject, response: JSONObject) {

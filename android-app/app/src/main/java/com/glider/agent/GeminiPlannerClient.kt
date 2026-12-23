@@ -130,6 +130,94 @@ class GeminiPlannerClient(private val apiKey: String) {
     }
 
     /**
+     * Fast single-pass visual action verification (thinkingBudget=0).
+     * Checks whether [jpegBytes] visibly matches [expectation] (e.g. "YouTube quality is 1080p",
+     * "cat drawing visible on canvas", "text 'hello' was typed").
+     * Returns Triple(verified, observedSummary, errorOrNull).
+     */
+    fun verifyScreen(
+        jpegBytes: ByteArray,
+        expectation: String,
+    ): Triple<Boolean, String, String?> {
+        val exp = expectation.trim()
+        if (exp.isEmpty()) return Triple(false, "empty_expectation", "empty_expectation")
+        if (jpegBytes.isEmpty()) return Triple(false, "no_screen_frame", "no_screen_frame")
+
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val prompt =
+            "Look closely at this screenshot and verify whether the expected result ACTUALLY happened:\n" +
+                "Expected: \"$exp\"\n" +
+                "Be strictly honest — only set verified=true if there is clear visual evidence on screen.\n" +
+                "Return STRICT JSON ONLY:\n" +
+                "{\"verified\":true,\"observed\":\"short factual description of what is actually shown\"}"
+
+        val bodyJson = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", prompt))
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject()
+                                            .put("mimeType", "image/jpeg")
+                                            .put("data", b64)
+                                    )
+                                )
+                        )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.0)
+                    .put("responseMimeType", "application/json")
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            )
+            .toString()
+
+        val encodedKey = Uri.encode(apiKey.trim())
+        var lastError: String? = null
+
+        for (model in models) {
+            try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
+                val req = Request.Builder()
+                    .url(url)
+                    .post(bodyJson.toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        lastError = "$model HTTP ${resp.code}"
+                        Log.w("GliderVerify", "$lastError: ${raw.take(120)}")
+                        return@use
+                    }
+                    val text = JSONObject(raw).optJSONArray("candidates")
+                        ?.optJSONObject(0)?.optJSONObject("content")
+                        ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
+                    val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                    val obj = JSONObject(cleaned)
+                    val verified = obj.optBoolean("verified", false)
+                    val observed = obj.optString("observed", "")
+                        .trim()
+                        .ifEmpty { if (verified) "verified" else "expected state not visible" }
+                        .take(160)
+                    return Triple(verified, observed, null)
+                }
+            } catch (e: Exception) {
+                lastError = "$model error: ${e.message ?: "failed"}"
+            }
+        }
+        return Triple(false, "verification_unavailable (${lastError ?: "failed"})", lastError ?: "verification_failed")
+    }
+
+    /**
      * Generates clean multi-stroke vector polylines for ANY complex scene or object
      * mapped into the pixel rectangle centered at (cx, cy) with radii (rx, ry).
      */

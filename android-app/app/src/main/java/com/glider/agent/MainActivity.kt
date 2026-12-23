@@ -62,6 +62,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var apiKeyClearButton: TextView
     private lateinit var quickTextCard: LinearLayout
     private lateinit var quickTextInput: EditText
+    private lateinit var historySummaryText: TextView
+    private lateinit var historyPendingCard: LinearLayout
+    private lateinit var historyPendingText: TextView
+    private lateinit var historyListContainer: LinearLayout
+    private lateinit var undoLastButton: TextView
+    private var pendingActionId: Int = -1
     private val speedButtons = mutableMapOf<String, TextView>()
     private var apiKeyVisible = false
     private var pendingStartFlow = false
@@ -93,6 +99,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GliderAgentService.EXTRA_SHARE_SCREEN, prefs.getBoolean("share_screen", true))
                 putExtra(GliderAgentService.EXTRA_PLANNING, prefs.getString("planning", "live_only"))
                 putExtra(GliderAgentService.EXTRA_TEACHING_MODE, prefs.getBoolean("teaching_mode", false))
+                putExtra(GliderAgentService.EXTRA_CONFIRM_SENSITIVE, prefs.getBoolean("confirm_sensitive", true))
                 putExtra(GliderAgentService.EXTRA_SPEED_MODE, prefs.getString("speed_mode", "balanced"))
                 putExtra(GliderAgentService.EXTRA_CUSTOM_INSTRUCTIONS, prefs.getString("custom_instructions", ""))
             }
@@ -324,6 +331,14 @@ class MainActivity : AppCompatActivity() {
                 prefs.getBoolean("teaching_mode", false)
             ) { checked -> prefs.edit().putBoolean("teaching_mode", checked).apply() }
         )
+        settingsCard.addView(divider())
+        settingsCard.addView(
+            makeSwitchRow(
+                "Confirm destructive actions",
+                "Ask before uninstall, settings, or sensitive app taps.",
+                prefs.getBoolean("confirm_sensitive", true)
+            ) { checked -> prefs.edit().putBoolean("confirm_sensitive", checked).apply() }
+        )
 
         // Segmented Speed Control
         settingsCard.addView(TextView(this).apply {
@@ -417,6 +432,143 @@ class MainActivity : AppCompatActivity() {
             }
         }, spacedParams(dp(14)))
         body.addView(settingsCard, spacedParams(dp(14)))
+
+        // ─── Lightweight Task History & Recovery Card ───
+        val historyCard = makeCard()
+        val histHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        histHeader.addView(TextView(this).apply {
+            text = "Task History"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        historySummaryText = TextView(this).apply {
+            text = "✓ 0 · ✗ 0 · ⏳ 0"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(muted)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = roundedBox("#EEF3FA", borderLight, 10)
+        }
+        histHeader.addView(historySummaryText)
+        historyCard.addView(histHeader)
+
+        // Pending confirmation banner (shown only when an action awaits confirmation)
+        historyPendingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox("#FFFBEB", Color.parseColor("#F59E0B"), 12)
+            historyPendingText = TextView(this@MainActivity).apply {
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#92400E"))
+                setPadding(0, 0, 0, dp(8))
+            }
+            addView(historyPendingText)
+            val pBtnRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            pBtnRow.addView(TextView(this@MainActivity).apply {
+                text = "Approve"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(9).toFloat()
+                    setColor(emerald)
+                }
+                setOnClickListener {
+                    if (pendingActionId > 0) {
+                        startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
+                            action = GliderAgentService.ACTION_APPROVE_PENDING
+                            putExtra(GliderAgentService.EXTRA_PENDING_ID, pendingActionId)
+                        })
+                    }
+                }
+            })
+            pBtnRow.addView(TextView(this@MainActivity).apply {
+                text = "Cancel"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(crimson)
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                background = roundedBox("#FEF2F2", Color.parseColor("#FECACA"), 9)
+                setOnClickListener {
+                    if (pendingActionId > 0) {
+                        startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
+                            action = GliderAgentService.ACTION_DISMISS_PENDING
+                            putExtra(GliderAgentService.EXTRA_PENDING_ID, pendingActionId)
+                        })
+                    }
+                }
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) })
+            addView(pBtnRow)
+        }
+        historyCard.addView(historyPendingCard, spacedParams(dp(10)))
+
+        historyListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        historyCard.addView(historyListContainer)
+
+        val histBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        undoLastButton = TextView(this).apply {
+            text = "Undo Last"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cobalt)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#E6F0FF"))
+            }
+            setOnClickListener {
+                startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
+                    action = GliderAgentService.ACTION_UNDO_LAST
+                })
+            }
+        }
+        histBtnRow.addView(undoLastButton)
+        histBtnRow.addView(TextView(this).apply {
+            text = "Refresh"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(muted)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedBox("#EEF3FA", borderLight, 10)
+            setOnClickListener { updateTaskHistoryUI() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        histBtnRow.addView(TextView(this).apply {
+            text = "Clear"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(muted)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedBox("#EEF3FA", borderLight, 10)
+            setOnClickListener { GliderAgentService.clearTaskHistory() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        historyCard.addView(histBtnRow)
+        body.addView(historyCard, spacedParams(dp(14)))
 
         // ─── API Key Card ───
         val apiCard = makeCard()
@@ -536,6 +688,13 @@ class MainActivity : AppCompatActivity() {
 
         updateStatusIndicators()
         updateApiKeyUI()
+        updateTaskHistoryUI()
+        GliderAgentService.onHistoryChanged = { updateTaskHistoryUI() }
+    }
+
+    override fun onDestroy() {
+        GliderAgentService.onHistoryChanged = null
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -543,7 +702,79 @@ class MainActivity : AppCompatActivity() {
         updateStatusIndicators()
         updateApiKeyUI()
         updateSpeedSelector()
+        updateTaskHistoryUI()
         quickTextCard.visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
+    }
+
+    private fun updateTaskHistoryUI() {
+        val entries = GliderAgentService.getTaskHistory()
+        val doneCount = entries.count { it.status == "completed" }
+        val failCount = entries.count { it.status == "failed" }
+        val pendCount = entries.count { it.status == "pending" }
+        historySummaryText.text = "✓ $doneCount · ✗ $failCount · ⏳ $pendCount"
+
+        val uCount = GliderAgentService.undoCount()
+        undoLastButton.text = if (uCount > 0) "Undo Last ($uCount)" else "Undo Last"
+
+        val pending = GliderAgentService.getPendingEntry()
+        if (pending != null) {
+            pendingActionId = pending.id
+            historyPendingText.text = "Pending confirmation [${pending.time}]: ${pending.detail.ifBlank { pending.tool }}"
+            historyPendingCard.visibility = View.VISIBLE
+        } else {
+            pendingActionId = -1
+            historyPendingCard.visibility = View.GONE
+        }
+
+        historyListContainer.removeAllViews()
+        if (entries.isEmpty()) {
+            historyListContainer.addView(TextView(this).apply {
+                text = "Completed, failed, and pending actions will appear here with timestamps."
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            return
+        }
+
+        entries.takeLast(12).asReversed().forEach { entry ->
+            val (badgeColor, badgeBg, statusText) = when (entry.status) {
+                "completed" -> Triple(Color.parseColor("#047857"), "#ECFDF5", "done")
+                "failed" -> Triple(crimson, "#FEF2F2", "failed")
+                "pending" -> Triple(amber, "#FFFBEB", "pending")
+                else -> Triple(muted, "#EEF3FA", entry.status)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+            }
+            row.addView(TextView(this).apply {
+                text = entry.time
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTextColor(muted)
+                setPadding(0, 0, dp(6), 0)
+            })
+            row.addView(TextView(this).apply {
+                text = statusText
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(badgeColor)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = roundedBox(badgeBg, badgeColor, 8)
+            })
+            val desc = if (entry.detail.isNotBlank()) "${entry.tool} · ${entry.detail}" else entry.tool
+            row.addView(TextView(this).apply {
+                text = desc
+                textSize = 11f
+                setTextColor(ink)
+                maxLines = 2
+                setPadding(dp(8), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            historyListContainer.addView(row)
+        }
     }
 
     private fun updateSpeedSelector() {

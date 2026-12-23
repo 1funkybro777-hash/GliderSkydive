@@ -1014,24 +1014,80 @@ class DesktopActions:
         t = (self.get_active_window_title() if title is None else title).lower()
         return any(kw in t for kw in self._SENSITIVE_KEYWORDS)
 
+    def _ensure_undo_stack(self) -> List[dict]:
+        if not hasattr(self, "_file_undo_stack"):
+            self._file_undo_stack: List[dict] = []
+        return self._file_undo_stack
+
+    def undo_stack_count(self) -> int:
+        return len(self._ensure_undo_stack())
+
+    def peek_undo_label(self) -> str:
+        stack = self._ensure_undo_stack()
+        return str(stack[-1].get("label", "last file move")) if stack else ""
+
     def undo_last_file_move(self) -> dict:
-        moves = getattr(self, "_file_undo_stack", None)
+        moves = self._ensure_undo_stack()
         if not moves:
             return {"status": "no_file_move_to_undo"}
-        dst_s, src_s = moves.pop()
-        dst_p, src_p = Path(dst_s), Path(src_s)
-        if not dst_p.exists():
-            return {"error": f"moved_file_missing:{dst_p}"}
-        src_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(dst_p), str(src_p))
-        return {"status": "undone_move", "restored": str(src_p)}
+        entry = moves.pop()
+        # Backward compatibility if any older tuple entry is present
+        if isinstance(entry, tuple) and len(entry) == 2:
+            label = f"move {Path(entry[1]).name}"
+            pairs = [entry]
+        else:
+            label = str(entry.get("label", "file move"))
+            pairs = list(entry.get("pairs") or [])
+
+        restored: List[str] = []
+        missing: List[str] = []
+        conflicts: List[str] = []
+        for dst_s, src_s in reversed(pairs):
+            dst_p, src_p = Path(dst_s), Path(src_s)
+            if not dst_p.exists():
+                missing.append(str(dst_p))
+                continue
+            if src_p.exists():
+                conflicts.append(str(src_p))
+                continue
+            src_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst_p), str(src_p))
+            if src_p.exists():
+                restored.append(str(src_p))
+
+        # Remove now-empty bucket folders created by sort_by_type only if safe & empty
+        if isinstance(entry, dict) and entry.get("cleanup_empty_dirs"):
+            for d in entry["cleanup_empty_dirs"]:
+                try:
+                    dp = Path(d)
+                    if dp.is_dir() and not any(dp.iterdir()):
+                        dp.rmdir()
+                except Exception:
+                    pass
+
+        if not restored:
+            return {
+                "error": "undo_failed",
+                "label": label,
+                "missing": missing[:5],
+                "conflicts": conflicts[:5],
+            }
+        return {
+            "status": "undone_move",
+            "label": label,
+            "restoredCount": len(restored),
+            "restored": restored[:8],
+            "missing": missing[:5],
+            "conflicts": conflicts[:5],
+            "verified": len(missing) == 0 and len(conflicts) == 0,
+            "undoRemaining": len(moves),
+        }
 
     def file_action(self, action: str, path: str, dest: str = "", pattern: str = "*") -> dict:
-        """Deterministic file organizer (list, mkdir, move, sort_by_type) — zero misclicks."""
+        """Deterministic file organizer (list, mkdir, move, sort_by_type) with batch undo & verification."""
         act = (action or "").strip().lower()
         src = self.resolve_user_path(path)
-        if not hasattr(self, "_file_undo_stack"):
-            self._file_undo_stack: List[Tuple[str, str]] = []
+        stack = self._ensure_undo_stack()
 
         if act == "list":
             if not src.exists():
@@ -1046,7 +1102,7 @@ class DesktopActions:
         if act == "mkdir":
             target = src if not dest else (src / dest)
             target.mkdir(parents=True, exist_ok=True)
-            return {"status": "created", "path": str(target)}
+            return {"status": "created", "path": str(target), "verified": target.is_dir()}
 
         if act == "move":
             if not src.exists():
@@ -1054,25 +1110,50 @@ class DesktopActions:
             dst = self.resolve_user_path(dest)
             if src.is_dir() and pattern and pattern != "*":
                 dst.mkdir(parents=True, exist_ok=True)
-                moved = 0
+                batch: List[Tuple[str, str]] = []
                 for f in list(src.glob(pattern)):
                     if f.is_file():
                         target = dst / f.name
                         if target.exists():
                             target = dst / f"{f.stem}_{int(time.time())}{f.suffix}"
                         shutil.move(str(f), str(target))
-                        self._file_undo_stack.append((str(target), str(f)))
-                        moved += 1
-                del self._file_undo_stack[:-20]
-                return {"status": "moved_pattern", "count": moved, "pattern": pattern, "dest": str(dst)}
+                        if target.exists():
+                            batch.append((str(target), str(f)))
+                if batch:
+                    stack.append({
+                        "t": time.strftime("%H:%M:%S"),
+                        "label": f"move {len(batch)} {pattern} -> {dst.name}",
+                        "pairs": batch,
+                    })
+                    del stack[:-20]
+                return {
+                    "status": "moved_pattern",
+                    "count": len(batch),
+                    "pattern": pattern,
+                    "dest": str(dst),
+                    "verified": all(Path(d).exists() for d, _ in batch),
+                    "undoAvailable": len(stack),
+                }
             if dst.exists() and dst.is_dir():
                 dst = dst / src.name
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
-            self._file_undo_stack.append((str(dst), str(src)))
-            del self._file_undo_stack[:-20]
-            return {"status": "moved", "src": str(src), "dest": str(dst)}
+            verified = dst.exists() and not src.exists()
+            if dst.exists():
+                stack.append({
+                    "t": time.strftime("%H:%M:%S"),
+                    "label": f"move {src.name} -> {dst.parent.name}",
+                    "pairs": [(str(dst), str(src))],
+                })
+                del stack[:-20]
+            return {
+                "status": "moved",
+                "src": str(src),
+                "dest": str(dst),
+                "verified": verified,
+                "undoAvailable": len(stack),
+            }
 
         if act == "sort_by_type":
             if not src.is_dir():
@@ -1087,6 +1168,8 @@ class DesktopActions:
                 "Installers": {".exe", ".msi"},
             }
             counts: dict[str, int] = {}
+            batch_pairs: List[Tuple[str, str]] = []
+            created_dirs: List[str] = []
             for child in list(src.iterdir()):
                 if not child.is_file():
                     continue
@@ -1095,13 +1178,32 @@ class DesktopActions:
                 if not folder:
                     continue
                 target_dir = src / folder
-                target_dir.mkdir(exist_ok=True)
+                if not target_dir.exists():
+                    target_dir.mkdir(exist_ok=True)
+                    created_dirs.append(str(target_dir))
                 target = target_dir / child.name
                 if target.exists():
                     target = target_dir / f"{child.stem}_{int(time.time())}{child.suffix}"
                 shutil.move(str(child), str(target))
-                counts[folder] = counts.get(folder, 0) + 1
-            return {"status": "sorted", "path": str(src), "moved": counts}
+                if target.exists():
+                    batch_pairs.append((str(target), str(child)))
+                    counts[folder] = counts.get(folder, 0) + 1
+            if batch_pairs:
+                stack.append({
+                    "t": time.strftime("%H:%M:%S"),
+                    "label": f"sort_by_type {src.name} ({len(batch_pairs)} files)",
+                    "pairs": batch_pairs,
+                    "cleanup_empty_dirs": created_dirs,
+                })
+                del stack[:-20]
+            return {
+                "status": "sorted",
+                "path": str(src),
+                "moved": counts,
+                "totalMoved": len(batch_pairs),
+                "verified": all(Path(d).exists() for d, _ in batch_pairs),
+                "undoAvailable": len(stack),
+            }
 
         return {"error": f"unknown_file_action:{act}"}
 

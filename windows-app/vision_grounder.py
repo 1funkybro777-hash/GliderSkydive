@@ -218,3 +218,40 @@ def detect_canvas_bounds(
     if (right - left) < 160 or (bottom - top) < 140:
         return None
     return left, top, right, bottom
+
+
+def verify_screen(
+    api_key: str,
+    full_img: Image.Image,
+    expectation: str,
+) -> Tuple[bool, str, str]:
+    """
+    Fast single-pass visual action verification (thinkingBudget=0).
+    Checks whether the current screen visibly matches [expectation]
+    (e.g. 'YouTube quality is set to 1080p', 'Hello typed in Notepad',
+    'house drawing visible on canvas').
+    Returns (verified, observed_summary, model_or_error).
+    """
+    exp = (expectation or "").strip()
+    if not exp:
+        return False, "empty_expectation", "empty_expectation"
+    if not (api_key or "").strip():
+        return False, "missing_api_key", "missing_api_key"
+
+    prompt = (
+        f"Look closely at this screenshot and verify whether the expected result ACTUALLY happened:\n"
+        f"Expected: \"{exp}\"\n"
+        "Be strictly honest — only set verified=true if there is clear visual evidence on screen.\n"
+        "Return STRICT JSON ONLY:\n"
+        '{"verified": true, "observed": "short factual description of what is actually shown"}'
+    )
+    b64 = _img_to_jpeg_b64(full_img, max_width=1024, quality=80)
+    parsed, info = _call_grounding_json(api_key, b64, prompt, timeout=7.0)
+    if parsed is None:
+        return False, f"verification_unavailable ({info})", info
+    verified = bool(parsed.get("verified") is True)
+    observed = str(parsed.get("observed") or "").strip()[:160]
+    if not observed:
+        observed = "verified" if verified else "expected state not visible"
+    return verified, observed, info
+

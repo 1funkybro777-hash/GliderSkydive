@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -271,6 +273,9 @@ class GliderMainWindow(QMainWindow):
 
         self._settings = load_settings()
         self._agent: Optional[GliderLiveAgent] = None
+        self._last_actions: Optional[DesktopActions] = None
+        self._history_entries: list[dict] = []
+        self._pending_entry_id: Optional[int] = None
         self._overlay = GliderDesktopOverlay(on_stop=self._stop_session)
         self._quitting = False
         self._tray: Optional[QSystemTrayIcon] = None
@@ -399,8 +404,8 @@ class GliderMainWindow(QMainWindow):
         self._chk_teach.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_teach)
 
-        self._chk_confirm = QCheckBox("Pause before risky actions (send / delete / payment)")
-        self._chk_confirm.setChecked(bool(self._settings.get("confirm_sensitive", False)))
+        self._chk_confirm = QCheckBox("Confirm destructive actions (move files, settings, uninstall, risky)")
+        self._chk_confirm.setChecked(bool(self._settings.get("confirm_sensitive", True)))
         self._chk_confirm.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_confirm)
 
@@ -541,6 +546,90 @@ class GliderMainWindow(QMainWindow):
         key_l.addWidget(dpapi_note)
 
         layout.addWidget(key_card)
+
+        # ── Task History & Recovery card ─────────────────────────────────────
+        hist_card = QFrame()
+        hist_card.setObjectName("card")
+        hist_l = QVBoxLayout(hist_card)
+        hist_l.setContentsMargins(16, 14, 16, 14)
+        hist_l.setSpacing(8)
+
+        hist_header = QHBoxLayout()
+        hist_title = QLabel("Task History")
+        hist_title.setObjectName("sectionTitle")
+        self._history_summary = QLabel("✓ 0  ·  ✗ 0  ·  ⏳ 0")
+        self._history_summary.setObjectName("muted")
+        self._history_summary.setStyleSheet(
+            "color: #365075; background: #EEF3FA; border: 1px solid #D5E0F2; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        hist_header.addWidget(hist_title)
+        hist_header.addStretch(1)
+        hist_header.addWidget(self._history_summary)
+        hist_l.addLayout(hist_header)
+
+        self._pending_bar = QFrame()
+        self._pending_bar.setStyleSheet(
+            "background-color: #FFFBEB; border: 1px solid #F59E0B; border-radius: 10px;"
+        )
+        pend_l = QVBoxLayout(self._pending_bar)
+        pend_l.setContentsMargins(10, 8, 10, 8)
+        pend_l.setSpacing(6)
+        self._pending_label = QLabel("")
+        self._pending_label.setWordWrap(True)
+        self._pending_label.setStyleSheet("color: #92400E; font-size: 12px; font-weight: 700; border: none;")
+        pend_l.addWidget(self._pending_label)
+        pend_btns = QHBoxLayout()
+        pend_btns.setSpacing(6)
+        approve_btn = QPushButton("Approve")
+        approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        approve_btn.setStyleSheet(
+            "background: #10B981; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 700;"
+        )
+        approve_btn.clicked.connect(self._approve_pending_action)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "background: #FEF2F2; color: #DC2626; border: 1px solid #FECACA; border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 700;"
+        )
+        cancel_btn.clicked.connect(self._dismiss_pending_action)
+        pend_btns.addWidget(approve_btn)
+        pend_btns.addWidget(cancel_btn)
+        pend_btns.addStretch(1)
+        pend_l.addLayout(pend_btns)
+        self._pending_bar.setVisible(False)
+        hist_l.addWidget(self._pending_bar)
+
+        self._history_list = QListWidget()
+        self._history_list.setFixedHeight(132)
+        self._history_list.setStyleSheet(
+            "QListWidget { background-color: #F8FAFE; border: 1px solid #DCE5F4; border-radius: 10px; "
+            "padding: 4px; font-size: 11px; color: #0B1F3A; }"
+            "QListWidget::item { padding: 4px 6px; border-radius: 6px; }"
+        )
+        self._history_list.addItem("Completed, failed, and pending actions will appear here with timestamps.")
+        hist_l.addWidget(self._history_list)
+
+        hist_btn_row = QHBoxLayout()
+        hist_btn_row.setSpacing(6)
+        self._undo_btn = QPushButton("Undo Last")
+        self._undo_btn.setObjectName("ghostBtn")
+        self._undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._undo_btn.clicked.connect(self._undo_last_action)
+        refresh_hist_btn = QPushButton("Refresh")
+        refresh_hist_btn.setObjectName("ghostBtn")
+        refresh_hist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_hist_btn.clicked.connect(self._refresh_history_ui)
+        clear_hist_btn = QPushButton("Clear")
+        clear_hist_btn.setObjectName("ghostBtn")
+        clear_hist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_hist_btn.clicked.connect(self._clear_task_history)
+        hist_btn_row.addWidget(self._undo_btn)
+        hist_btn_row.addWidget(refresh_hist_btn)
+        hist_btn_row.addWidget(clear_hist_btn)
+        hist_btn_row.addStretch(1)
+        hist_l.addLayout(hist_btn_row)
+        layout.addWidget(hist_card)
 
         # ── Diagnostics & Self-Test card (launcher only, not overlay) ────────
         diag_card = QFrame()
@@ -827,16 +916,113 @@ class GliderMainWindow(QMainWindow):
         agent.session_stopped.connect(self._on_session_stopped)
         agent.log_event.connect(self._append_log)
         agent.stats_changed.connect(self._update_stats)
+        agent.history_changed.connect(self._update_history_ui)
 
         self._log_box.clear()
         self._sync_mic_ui(False)
         self._agent = agent
+        self._last_actions = agent.actions
+        self._update_history_ui(agent.get_history())
         self._overlay.show()
         self._set_running_ui(True)
         if self._tray is not None:
             self._tray_toggle_act.setText("Stop Glider")
         agent.start()
         self.showMinimized()
+
+    def _refresh_history_ui(self) -> None:
+        if self._agent is not None:
+            self._update_history_ui(self._agent.get_history())
+        else:
+            self._update_history_ui(self._history_entries)
+
+    def _update_history_ui(self, entries: list) -> None:
+        self._history_entries = list(entries)
+        done_n = sum(1 for e in entries if e.get("status") == "completed")
+        fail_n = sum(1 for e in entries if e.get("status") == "failed")
+        pend_n = sum(1 for e in entries if e.get("status") == "pending")
+        self._history_summary.setText(f"✓ {done_n}  ·  ✗ {fail_n}  ·  ⏳ {pend_n}")
+
+        actions_ref = self._agent.actions if self._agent is not None else self._last_actions
+        undo_n = actions_ref.undo_stack_count() if actions_ref is not None else 0
+        self._undo_btn.setText(f"Undo Last ({undo_n})" if undo_n > 0 else "Undo Last")
+
+        pending_item = next((e for e in reversed(entries) if e.get("status") == "pending"), None)
+        if pending_item is not None and self._agent is not None:
+            self._pending_entry_id = int(pending_item.get("id", -1))
+            desc = pending_item.get("detail") or pending_item.get("tool", "")
+            self._pending_label.setText(f"Pending confirmation [{pending_item.get('t', '')}]: {desc}")
+            self._pending_bar.setVisible(True)
+        else:
+            self._pending_entry_id = None
+            self._pending_bar.setVisible(False)
+
+        self._history_list.clear()
+        if not entries:
+            item = QListWidgetItem("Completed, failed, and pending actions will appear here with timestamps.")
+            item.setForeground(QColor("#5C6F8C"))
+            self._history_list.addItem(item)
+            return
+
+        color_map = {
+            "completed": QColor("#047857"),
+            "failed": QColor("#DC2626"),
+            "pending": QColor("#B45309"),
+            "cancelled": QColor("#64748B"),
+        }
+        badge_map = {
+            "completed": "DONE",
+            "failed": "FAIL",
+            "pending": "PENDING",
+            "cancelled": "CANCEL",
+        }
+        for entry in reversed(entries[-20:]):
+            status = str(entry.get("status", "completed"))
+            detail = str(entry.get("detail", "")).strip()
+            tool = str(entry.get("tool", ""))
+            text = f"[{entry.get('t', '')}] {badge_map.get(status, status.upper())} · {tool}"
+            if detail:
+                text += f" — {detail}"
+            item = QListWidgetItem(text)
+            item.setForeground(color_map.get(status, QColor("#0B1F3A")))
+            self._history_list.addItem(item)
+
+    def _undo_last_action(self) -> None:
+        if self._agent is not None:
+            res = self._agent.undo_last()
+        elif self._last_actions is not None:
+            res = self._last_actions.undo_last_file_move()
+            self._refresh_history_ui()
+        else:
+            res = {"status": "nothing_to_undo"}
+        status = res.get("status", "")
+        if status == "undone_move":
+            QMessageBox.information(
+                self,
+                "Glider Undo",
+                f"Restored {res.get('restoredCount', 1)} file(s): {res.get('label', 'file move')}",
+            )
+        elif status == "sent_ctrl_z":
+            self._append_log(write_log("UNDO: sent Ctrl+Z"))
+        elif res.get("error"):
+            self._show_error(f"Undo failed: {res.get('error')}")
+        else:
+            QMessageBox.information(self, "Glider Undo", "No file moves available to undo.")
+
+    def _approve_pending_action(self) -> None:
+        if self._agent is not None and self._pending_entry_id is not None:
+            self._agent.approve_pending(self._pending_entry_id)
+
+    def _dismiss_pending_action(self) -> None:
+        if self._agent is not None and self._pending_entry_id is not None:
+            self._agent.dismiss_pending(self._pending_entry_id)
+
+    def _clear_task_history(self) -> None:
+        if self._agent is not None:
+            self._agent.clear_history()
+        else:
+            self._history_entries.clear()
+            self._update_history_ui([])
 
     def _restore_and_focus_cmd(self) -> None:
         self._restore_window()
@@ -919,6 +1105,7 @@ class GliderMainWindow(QMainWindow):
             self._tray_toggle_act.setText("Start Glider")
         self._sync_mic_ui(False)
         self._agent = None
+        self._refresh_history_ui()
         if not self._quitting:
             self._restore_window()
 
