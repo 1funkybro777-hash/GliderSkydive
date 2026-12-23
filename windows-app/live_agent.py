@@ -322,7 +322,7 @@ def build_setup_payload(
         ),
         _fn(
             "system_control",
-            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), list_plugins.",
+            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), history (recent action log), undo (undo last file move or Ctrl+Z), list_plugins.",
             {
                 "action": _prop("STRING", "Plugin action name"),
                 "value": _prop("STRING", "Optional value for volume_set, brightness_set, clipboard_set, calc"),
@@ -439,16 +439,30 @@ class GliderLiveAgent(QObject):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._send_lock: Optional[asyncio.Lock] = None
         self._text_queue: "queue.Queue[str]" = queue.Queue()
-        self._audio_out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=250)
+        self._audio_out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=120)
         self._playback_clear = threading.Event()
         self._active_model = PRIMARY_MODEL
         self._frames_sent = 0
+        self._frames_skipped = 0
         self._tools_called = 0
+        self._tools_failed = 0
+        self._connect_ms = 0
+        self._resp_ms = 0
+        self._last_prompt_t = 0.0
+        self._reconnects = 0
+        self._last_sent_img = None
+        self._last_sent_t = 0.0
+        self._action_history: List[Dict[str, Any]] = []
         self._capture_fail_streak = 0
         self._mic_muted = False
         self._is_typing_now = False
         self._double_esc = DoubleEscDetector(0.65)
         self._session_start_t = 0.0
+
+    def _record_history(self, tool: str, status: str) -> None:
+        self._action_history.append({"t": time.strftime("%H:%M:%S"), "tool": tool, "status": status})
+        if len(self._action_history) > 30:
+            del self._action_history[:-30]
 
     def set_mic_muted(self, muted: bool) -> None:
         self._mic_muted = bool(muted)
@@ -469,7 +483,12 @@ class GliderLiveAgent(QObject):
         self.stats_changed.emit({
             "model": self._active_model.replace("models/", ""),
             "frames": self._frames_sent,
+            "frames_skipped": self._frames_skipped,
             "tools": self._tools_called,
+            "failed": self._tools_failed,
+            "connect_ms": self._connect_ms,
+            "resp_ms": self._resp_ms,
+            "reconnects": self._reconnects,
             "teaching": self.teaching_mode,
             "res": self._last_res_label,
             "mic_muted": self._mic_muted,
@@ -491,6 +510,12 @@ class GliderLiveAgent(QObject):
     def stop(self) -> None:
         self._stop_event.set()
         self._playback_clear.set()
+        self._last_sent_img = None
+        while not self._audio_out_queue.empty():
+            try:
+                self._audio_out_queue.get_nowait()
+            except queue.Empty:
+                break
         loop = self._loop
         if loop and loop.is_running():
             loop.call_soon_threadsafe(lambda: None)
@@ -529,25 +554,49 @@ class GliderLiveAgent(QObject):
             f"Session start | mode={mode_str} | screen={self.actions.screen_w}x{self.actions.screen_h} "
             f"| admin={is_admin()} | teaching={self.teaching_mode} | share_screen={self.share_screen}"
         )
-        # Primary: gemini-4-live (fast/BLOCKING by default — works on Free & Paid tiers,
-        # emits toolCall in < 1s without the upstream thinkingLevel=LOW filler-loop bug).
-        ok = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=self.thinking_mode)
-        if not ok and not self._stop_event.is_set():
-            self.bubble_changed.emit("Switching model...")
-            self._log(f"Falling back to {FALLBACK_MODEL} (fast_BLOCKING)")
-            await self._connect_and_loop(FALLBACK_MODEL, enable_thinking=False)
+        attempt = 0
+        max_reconnects = 4
+        while not self._stop_event.is_set():
+            ok, fatal_auth = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=self.thinking_mode)
+            if self._stop_event.is_set() or fatal_auth:
+                break
+            if not ok:
+                self.bubble_changed.emit("Switching model...")
+                self._log(f"Falling back to {FALLBACK_MODEL} (fast_BLOCKING)")
+                ok2, fatal_auth2 = await self._connect_and_loop(FALLBACK_MODEL, enable_thinking=False)
+                if self._stop_event.is_set() or fatal_auth2:
+                    break
+                if ok2:
+                    attempt = 0
+                    continue
+            attempt += 1
+            if attempt > max_reconnects:
+                self.error_occurred.emit("Disconnected after multiple reconnect attempts.")
+                break
+            delay = min(6.0, 2.0 ** (attempt - 1))
+            self._reconnects += 1
+            self._emit_stats()
+            self.bubble_changed.emit(f"Reconnecting ({attempt}/{max_reconnects})...")
+            self._log(f"Auto-reconnecting in {delay:.1f}s (attempt {attempt}/{max_reconnects})")
+            for _ in range(int(delay * 10)):
+                if self._stop_event.is_set():
+                    return
+                await asyncio.sleep(0.1)
 
-    async def _connect_and_loop(self, model: str, enable_thinking: bool) -> bool:
+    async def _connect_and_loop(self, model: str, enable_thinking: bool) -> Tuple[bool, bool]:
         encoded = urllib.parse.quote(self.api_key, safe="")
         url = f"{WS_ENDPOINT}?key={encoded}"
         setup_done = False
+        fatal_auth = False
         self._active_model = model
         self._emit_stats()
+        t_conn = time.monotonic()
 
         try:
             async with websockets.connect(url, open_timeout=15, ping_interval=20, max_size=8 * 1024 * 1024) as ws:
+                self._connect_ms = int((time.monotonic() - t_conn) * 1000)
                 self.bubble_changed.emit("Setting up...")
-                self._log(f"Connected WS, sending setup ({model}, thinking={enable_thinking})")
+                self._log(f"Connected WS in {self._connect_ms}ms, sending setup ({model}, thinking={enable_thinking})")
                 setup_payload = build_setup_payload(
                     model=model,
                     enable_thinking=enable_thinking,
@@ -559,25 +608,28 @@ class GliderLiveAgent(QObject):
                 )
                 await self._send_json(ws, setup_payload)
 
-                # Wait for setupComplete
                 raw = await asyncio.wait_for(ws.recv(), timeout=15)
                 msg = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
                 if "error" in msg:
                     err_msg = msg["error"].get("message", "Setup error")
                     self._log(f"Setup error on {model}: {err_msg}")
-                    if model == FALLBACK_MODEL:
+                    low = err_msg.lower()
+                    if "api key" in low or "invalid" in low or "permission" in low or "401" in low or "403" in low:
+                        fatal_auth = True
                         self.error_occurred.emit(err_msg)
-                    return False
+                    elif model == FALLBACK_MODEL:
+                        self.error_occurred.emit(err_msg)
+                    return False, fatal_auth
                 if "setupComplete" not in msg:
                     self._log(f"Unexpected setup response on {model}: {str(msg)[:140]}")
-                    return False
+                    return False, False
 
                 setup_done = True
+                self._last_sent_img = None
                 self._log(f"Ready on {model}")
                 self._emit_stats()
                 self.bubble_changed.emit("Teaching Mode" if self.teaching_mode else "Listening")
 
-                # Start local audio playback worker thread
                 playback_thread = threading.Thread(target=self._audio_playback_loop, daemon=True)
                 playback_thread.start()
 
@@ -609,16 +661,20 @@ class GliderLiveAgent(QObject):
                             if exc is not None:
                                 self._log(f"Task error: {exc}")
                         break
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.08)
 
                 for t in tasks:
                     t.cancel()
-                return True
+                return True, False
         except Exception as exc:
-            self._log(f"Connection error on {model}: {exc}")
-            if not self._stop_event.is_set() and (setup_done or model == FALLBACK_MODEL):
-                self.error_occurred.emit(str(exc))
-            return setup_done
+            msg = str(exc)
+            low = msg.lower()
+            if "401" in low or "403" in low or "api key" in low:
+                fatal_auth = True
+            self._log(f"Connection error on {model}: {msg}")
+            if not self._stop_event.is_set() and (fatal_auth or model == FALLBACK_MODEL):
+                self.error_occurred.emit(msg)
+            return setup_done, fatal_auth
 
     async def _recv_loop(self, ws) -> None:
         while not self._stop_event.is_set():
@@ -647,6 +703,10 @@ class GliderLiveAgent(QObject):
                 for part in (sc.get("modelTurn") or {}).get("parts") or []:
                     b64 = ((part.get("inlineData") or {}).get("data")) or ""
                     if b64 and self.speak_replies:
+                        if self._last_prompt_t > 0:
+                            self._resp_ms = int((time.monotonic() - self._last_prompt_t) * 1000)
+                            self._last_prompt_t = 0.0
+                            self._emit_stats()
                         try:
                             self._audio_out_queue.put_nowait(base64.b64decode(b64))
                         except queue.Full:
@@ -658,31 +718,67 @@ class GliderLiveAgent(QObject):
                     cid = call.get("id", "")
                     name = call.get("name", "")
                     args = call.get("args") or {}
+                    if self._last_prompt_t > 0:
+                        self._resp_ms = int((time.monotonic() - self._last_prompt_t) * 1000)
+                        self._last_prompt_t = 0.0
                     self._tools_called += 1
+                    sensitive = self.actions.is_sensitive_window()
+                    if sensitive:
+                        self._log(f"TOOL -> {name}([redacted:sensitive_window])")
+                    else:
+                        self._log(f"TOOL -> {name}({json.dumps(args, ensure_ascii=False)[:110]})")
+
+                    if sensitive and self.confirm_sensitive and name in ("click_target", "click", "double_click", "type_text", "hotkey"):
+                        result: Dict[str, Any] = {
+                            "blocked": "sensitive_screen_confirmation_required",
+                            "sensitiveScreen": True,
+                            "hint": "A banking/password/payment window is active. Briefly ask the user to confirm before interacting.",
+                        }
+                    else:
+                        result = await asyncio.to_thread(self._execute_tool, name, args)
+                        if sensitive and isinstance(result, dict):
+                            result["sensitiveScreen"] = True
+
+                    is_err = isinstance(result, dict) and ("error" in result or "blocked" in result)
+                    if is_err:
+                        self._tools_failed += 1
+                        self._record_history(name, "fail")
+                    else:
+                        self._record_history(name, "ok")
                     self._emit_stats()
-                    self._log(f"TOOL -> {name}({json.dumps(args, ensure_ascii=False)[:120]})")
-                    result = await asyncio.to_thread(self._execute_tool, name, args)
-                    self._log(f"RESULT <- {name}: {json.dumps(result, ensure_ascii=False)[:160]}")
-                    # Push an immediate fresh frame before returning the BLOCKING toolResponse
-                    # so the model sees the newly opened app/page right away and chains step 2.
-                    if self.share_screen and name in (
+                    if sensitive:
+                        self._log(f"RESULT <- {name}: {'fail' if is_err else 'ok'} [redacted:sensitive_window]")
+                    else:
+                        self._log(f"RESULT <- {name}: {json.dumps(result, ensure_ascii=False)[:150]}")
+
+                    if self.share_screen and not sensitive and name in (
                         "click_target", "click", "double_click", "drag", "scroll",
                         "type_text", "hotkey", "open_app", "open_url", "focus_window",
                     ):
                         try:
-                            await self._send_screen_frame(ws)
+                            await self._send_screen_frame(ws, force=True)
                         except Exception:
                             pass
-                    # Omit `scheduling` so this works in both BLOCKING and Thinking modes.
+                    self._last_prompt_t = time.monotonic()
                     await self._send_json(ws, {
                         "toolResponse": {
                             "functionResponses": [{"id": cid, "name": name, "response": result}]
                         }
                     })
 
-    async def _send_screen_frame(self, ws) -> Tuple[int, str]:
+    async def _send_screen_frame(self, ws, force: bool = False) -> Tuple[int, str]:
+        if self.actions.is_sensitive_window():
+            self._frames_skipped += 1
+            return 0, "REDACTED"
         tier, eff_w, quality, _gap = self._quality.current_params(self.actions.screen_w)
         target_w = 0 if eff_w >= self.actions.screen_w else eff_w
+        img = await asyncio.to_thread(self.actions.capture_image)
+        now = time.monotonic()
+        if not force and self._last_sent_img is not None and (now - self._last_sent_t) < 4.5:
+            diff = await asyncio.to_thread(compute_frame_diff, self._last_sent_img, img)
+            if diff < 0.35:
+                self._frames_skipped += 1
+                return 0, tier
         jpeg = await asyncio.to_thread(self.actions.capture_jpeg, target_w, quality)
         t0 = time.monotonic()
         await self._send_json(ws, {
@@ -691,6 +787,8 @@ class GliderLiveAgent(QObject):
             }
         })
         elapsed = time.monotonic() - t0
+        self._last_sent_img = img
+        self._last_sent_t = time.monotonic()
         switched = self._quality.record_upload(len(jpeg), elapsed)
         tier_after, eff_w_after, q_after, _ = self._quality.current_params(self.actions.screen_w)
         self._last_res_label = f"{eff_w_after}px q{q_after} ({tier_after})"
@@ -708,8 +806,9 @@ class GliderLiveAgent(QObject):
             try:
                 text = self._text_queue.get_nowait()
             except queue.Empty:
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.06)
                 continue
+            self._last_prompt_t = time.monotonic()
             self._log(f"TEXT -> {text[:100]}")
             await self._send_json(ws, {"realtimeInput": {"text": text}})
 
@@ -718,12 +817,13 @@ class GliderLiveAgent(QObject):
         while not self._stop_event.is_set():
             now = time.monotonic()
             _tier, _w, _q, adaptive_gap = self._quality.current_params(self.actions.screen_w)
-            min_gap = 0.25 if self._force_frame.is_set() else adaptive_gap
+            forced = self._force_frame.is_set()
+            min_gap = 0.22 if forced else adaptive_gap
             if now - last_sent >= min_gap:
                 self._force_frame.clear()
                 last_sent = now
                 try:
-                    await self._send_screen_frame(ws)
+                    await self._send_screen_frame(ws, force=forced)
                     self._capture_fail_streak = 0
                 except Exception as exc:
                     self._capture_fail_streak += 1
@@ -731,7 +831,7 @@ class GliderLiveAgent(QObject):
                         self._log(f"Screen capture error (#{self._capture_fail_streak}): {exc}")
                         if self._capture_fail_streak == 5:
                             self.error_occurred.emit(f"Screen capture failing: {exc}")
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.1)
 
     async def _mic_sender_loop(self, ws) -> None:
         loop = asyncio.get_running_loop()
@@ -747,11 +847,12 @@ class GliderLiveAgent(QObject):
                 pass
 
         try:
-            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=callback):
-                self._log("Microphone stream active (16 kHz)")
+            # 50ms chunks (800 samples @ 16 kHz) for faster voice turn latency
+            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=800, callback=callback):
+                self._log("Microphone stream active (16 kHz, 50ms chunks)")
                 while not self._stop_event.is_set():
                     try:
-                        chunk = await asyncio.wait_for(pcm_q.get(), timeout=0.25)
+                        chunk = await asyncio.wait_for(pcm_q.get(), timeout=0.2)
                     except asyncio.TimeoutError:
                         continue
                     if self._mic_muted:
@@ -832,6 +933,25 @@ class GliderLiveAgent(QObject):
                 val = str(args.get("value", "")).strip()
                 if act == "list_plugins":
                     return {"status": "ok", "plugins": list_plugins()}
+                if act == "history":
+                    return {
+                        "status": "ok",
+                        "total": self._tools_called,
+                        "failed": self._tools_failed,
+                        "reconnects": self._reconnects,
+                        "connectMs": self._connect_ms,
+                        "responseMs": self._resp_ms,
+                        "framesSkipped": self._frames_skipped,
+                        "recent": list(self._action_history[-15:]),
+                    }
+                if act == "undo":
+                    file_res = self.actions.undo_last_file_move()
+                    if file_res.get("status") == "undone_move":
+                        self.bubble_changed.emit("Undo file move")
+                        return file_res
+                    self.actions.hotkey(["ctrl", "z"])
+                    self.bubble_changed.emit("Undo (Ctrl+Z)")
+                    return {"status": "sent_ctrl_z"}
                 if act == "read_ui":
                     items = uia_plugin.read_ui_tree(40)
                     return {"status": "ok", "uiaAvailable": uia_plugin.is_available(), "controls": items}

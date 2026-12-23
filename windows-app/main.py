@@ -855,10 +855,18 @@ class GliderMainWindow(QMainWindow):
         mic = "MUTED" if data.get("mic_muted") else "LIVE"
         elapsed = int(data.get("elapsed", 0))
         mm, ss = divmod(elapsed, 60)
+        conn_ms = data.get("connect_ms", 0)
+        resp_ms = data.get("resp_ms", 0)
+        failed = data.get("failed", 0)
+        perf = f"  |  WS: {conn_ms}ms" if conn_ms else ""
+        if resp_ms:
+            perf += f"  |  Resp: {resp_ms}ms"
+        if failed:
+            perf += f"  |  Fail: {failed}"
         self._stats_label.setText(
             f"{mm:02d}:{ss:02d}  |  {data.get('model', '—')}  |  {res}  |  "
-            f"Mic: {mic}  |  Frames: {data.get('frames', 0)}  |  Actions: {data.get('tools', 0)}  |  "
-            f"Admin: {admin_txt}{teach}"
+            f"Mic: {mic}  |  Frames: {data.get('frames', 0)}  |  Actions: {data.get('tools', 0)}"
+            f"{perf}  |  Admin: {admin_txt}{teach}"
         )
 
     def _run_mouse_test(self) -> None:

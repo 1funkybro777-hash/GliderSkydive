@@ -106,6 +106,40 @@ class GliderAgentService : Service() {
     private var latestJpegBytes: ByteArray? = null
     @Volatile
     private var adaptiveQuality = 74
+    @Volatile
+    private var lastFrameSig: ByteArray? = null
+    @Volatile
+    private var lastSentFrameMs = 0L
+    @Volatile
+    private var framesSkipped = 0
+    @Volatile
+    private var totalActions = 0
+    @Volatile
+    private var failedActions = 0
+    @Volatile
+    private var projectionStarted = false
+    private val actionHistory = ArrayDeque<JSONObject>()
+
+    private fun recordHistory(tool: String, status: String) {
+        synchronized(actionHistory) {
+            actionHistory.addLast(
+                JSONObject()
+                    .put("t", System.currentTimeMillis() / 1000L)
+                    .put("tool", tool)
+                    .put("status", status)
+            )
+            while (actionHistory.size > 25) actionHistory.removeFirst()
+        }
+    }
+
+    private fun isSensitivePackage(pkg: String): Boolean {
+        val low = pkg.lowercase()
+        return listOf(
+            "bank", "paytm", "phonepe", "paisa", "gpay", "bhim", "paypal",
+            "cred", "bitwarden", "1password", "keepass", "lastpass",
+            "authenticator", "keyguard", "wallet", "binance", "coinbase"
+        ).any { low.contains(it) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -232,20 +266,34 @@ class GliderAgentService : Service() {
                     if (!isRunning) return
                     Log.d(TAG, "Ready with model=$usingModel")
                     overlay?.showBubble(if (teachingMode) "Teaching Mode" else "Listening")
-                    if (shareScreenImages) {
-                        try {
-                            startScreenProjection(resultCode, resultData, densityDpi)
-                        } catch (e: Exception) {
-                            showToast("Screen capture failed: ${e.message ?: "unknown error"}")
+                    if (!projectionStarted) {
+                        projectionStarted = true
+                        if (shareScreenImages) {
+                            try {
+                                startScreenProjection(resultCode, resultData, densityDpi)
+                            } catch (e: Exception) {
+                                showToast("Screen capture failed: ${e.message ?: "unknown error"}")
+                            }
                         }
+                        try {
+                            startMicCapture16k()
+                        } catch (e: Exception) {
+                            showToast("Mic failed: ${e.message ?: "unknown error"}")
+                            stopEverything()
+                            stopSelf()
+                        }
+                    } else {
+                        forceNextFrame = true
                     }
-                    try {
-                        startMicCapture16k()
-                    } catch (e: Exception) {
-                        showToast("Mic failed: ${e.message ?: "unknown error"}")
-                        stopEverything()
-                        stopSelf()
-                    }
+                }
+
+                override fun onReconnecting(attempt: Int, maxAttempts: Int) {
+                    if (!isRunning) return
+                    overlay?.showBubble("Reconnecting $attempt/$maxAttempts")
+                }
+
+                override fun onMetrics(connectMs: Long, responseMs: Long) {
+                    Log.d(TAG, "Metrics: ws=${connectMs}ms resp=${responseMs}ms")
                 }
 
                 override fun onInteractionStatus(status: String) {
@@ -358,7 +406,23 @@ class GliderAgentService : Service() {
             "system_control" -> {
                 val act = args.optString("action", "")
                 val value = args.optString("value", "")
-                val out = GliderSystemPlugin.handleAction(this, act, value)
+                val out = if (act.lowercase().trim() == "history") {
+                    val (connMs, respMs) = geminiClient?.lastMetrics() ?: (0L to 0L)
+                    val recent = JSONArray()
+                    synchronized(actionHistory) {
+                        actionHistory.forEach { recent.put(it) }
+                    }
+                    JSONObject()
+                        .put("status", "ok")
+                        .put("total", totalActions)
+                        .put("failed", failedActions)
+                        .put("framesSkipped", framesSkipped)
+                        .put("connectMs", connMs)
+                        .put("responseMs", respMs)
+                        .put("recent", recent)
+                } else {
+                    GliderSystemPlugin.handleAction(this, act, value)
+                }
                 overlay?.showBubble("Plugin: ${act.take(14)}")
                 geminiClient?.sendToolResponse(callId, name, out)
                 return
@@ -525,6 +589,14 @@ class GliderAgentService : Service() {
             response.put("error", e.message ?: "action_failed")
         }
 
+        totalActions++
+        val activePkg = acc.getCurrentPackage()
+        if (isSensitivePackage(activePkg)) {
+            response.put("sensitiveScreen", true)
+        }
+        val failed = response.has("error") || response.has("blocked")
+        if (failed) failedActions++
+        recordHistory(name, if (failed) "fail" else "ok")
         geminiClient?.sendToolResponse(callId, name, response)
     }
 
@@ -703,6 +775,11 @@ class GliderAgentService : Service() {
                     adaptiveQuality <= 70 -> 1050L
                     else -> 880L
                 }
+                val activePkg = GliderAccessibilityService.instance?.getCurrentPackage().orEmpty()
+                if (activePkg.isNotEmpty() && isSensitivePackage(activePkg)) {
+                    framesSkipped++
+                    return@setOnImageAvailableListener
+                }
                 val minGap = if (forceNextFrame) 190L else baseGap
                 if (now - lastFrameMs < minGap) return@setOnImageAvailableListener
                 val plane = image.planes[0]
@@ -711,6 +788,7 @@ class GliderAgentService : Service() {
                 if (pixelStride <= 0) return@setOnImageAvailableListener
                 val rowStride = plane.rowStride
                 val rowPadding = maxOf(0, rowStride - pixelStride * scaledW)
+                val wasForced = forceNextFrame
                 lastFrameMs = now
                 forceNextFrame = false
                 buffer.rewind()
@@ -721,6 +799,35 @@ class GliderAgentService : Service() {
                 )
                 bitmap.copyPixelsFromBuffer(buffer)
                 val cropped = Bitmap.createBitmap(bitmap, 0, 0, scaledW, scaledH)
+
+                // Fast 64-byte luminance signature to skip redundant JPEG encoding & uploads
+                val sig = ByteArray(64)
+                var idx = 0
+                for (gy in 0 until 8) {
+                    val py = ((gy + 0.5f) * scaledH / 8f).toInt().coerceIn(0, scaledH - 1)
+                    for (gx in 0 until 8) {
+                        val px = ((gx + 0.5f) * scaledW / 8f).toInt().coerceIn(0, scaledW - 1)
+                        val c = cropped.getPixel(px, py)
+                        val lum = (((c shr 16) and 0xFF) * 3 + ((c shr 8) and 0xFF) * 6 + (c and 0xFF)) / 10
+                        sig[idx++] = lum.toByte()
+                    }
+                }
+                val prev = lastFrameSig
+                if (!wasForced && prev != null && (now - lastSentFrameMs) < 4500L) {
+                    var diffSum = 0
+                    for (k in 0 until 64) {
+                        diffSum += kotlin.math.abs((sig[k].toInt() and 0xFF) - (prev[k].toInt() and 0xFF))
+                    }
+                    if (diffSum / 64 < 3) {
+                        framesSkipped++
+                        cropped.recycle()
+                        bitmap.recycle()
+                        return@setOnImageAvailableListener
+                    }
+                }
+                lastFrameSig = sig
+                lastSentFrameMs = now
+
                 val out = ByteArrayOutputStream()
                 cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality, out)
                 val bytes = out.toByteArray()
@@ -772,13 +879,14 @@ class GliderAgentService : Service() {
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minBuf, 4096)
+            maxOf(minBuf, 3200)
         )
         audioRecord = record
         record.startRecording()
 
         micThread = Thread {
-            val buffer = ByteArray(3200)
+            // 50ms chunks (1600 bytes @ 16 kHz mono int16) for snappy voice turns
+            val buffer = ByteArray(1600)
             while (isRunning && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0 && !micMuted) {
@@ -809,7 +917,8 @@ class GliderAgentService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf, 8192))
+            .setBufferSizeInBytes(maxOf(minBuf, 4096))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
             .apply { play() }
@@ -819,7 +928,9 @@ class GliderAgentService : Service() {
         isRunning = false
         micMuted = false
         forceNextFrame = false
+        projectionStarted = false
         latestJpegBytes = null
+        lastFrameSig = null
         sketchClient = null
         actionExecutor?.shutdownNow()
         actionExecutor = null
@@ -836,7 +947,7 @@ class GliderAgentService : Service() {
         micThread = null
 
         audioTrack?.apply {
-            try { stop() } catch (_: Exception) {}
+            try { pause(); flush(); stop() } catch (_: Exception) {}
             release()
         }
         audioTrack = null

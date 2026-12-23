@@ -1003,10 +1003,35 @@ class DesktopActions:
                 return base / p[len(key) + 1:]
         return Path(os.path.expandvars(os.path.expanduser(p or str(home / "Downloads"))))
 
+    _SENSITIVE_KEYWORDS = (
+        "bank", "netbanking", "upi", "paypal", "stripe", "razorpay",
+        "password", "bitwarden", "1password", "keepass", "lastpass",
+        "authenticator", "otp", "cvv", "card number", "checkout",
+        "wallet", "crypto", "metamask", "binance", "coinbase",
+    )
+
+    def is_sensitive_window(self, title: Optional[str] = None) -> bool:
+        t = (self.get_active_window_title() if title is None else title).lower()
+        return any(kw in t for kw in self._SENSITIVE_KEYWORDS)
+
+    def undo_last_file_move(self) -> dict:
+        moves = getattr(self, "_file_undo_stack", None)
+        if not moves:
+            return {"status": "no_file_move_to_undo"}
+        dst_s, src_s = moves.pop()
+        dst_p, src_p = Path(dst_s), Path(src_s)
+        if not dst_p.exists():
+            return {"error": f"moved_file_missing:{dst_p}"}
+        src_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dst_p), str(src_p))
+        return {"status": "undone_move", "restored": str(src_p)}
+
     def file_action(self, action: str, path: str, dest: str = "", pattern: str = "*") -> dict:
         """Deterministic file organizer (list, mkdir, move, sort_by_type) — zero misclicks."""
         act = (action or "").strip().lower()
         src = self.resolve_user_path(path)
+        if not hasattr(self, "_file_undo_stack"):
+            self._file_undo_stack: List[Tuple[str, str]] = []
 
         if act == "list":
             if not src.exists():
@@ -1036,13 +1061,17 @@ class DesktopActions:
                         if target.exists():
                             target = dst / f"{f.stem}_{int(time.time())}{f.suffix}"
                         shutil.move(str(f), str(target))
+                        self._file_undo_stack.append((str(target), str(f)))
                         moved += 1
+                del self._file_undo_stack[:-20]
                 return {"status": "moved_pattern", "count": moved, "pattern": pattern, "dest": str(dst)}
             if dst.exists() and dst.is_dir():
                 dst = dst / src.name
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
+            self._file_undo_stack.append((str(dst), str(src)))
+            del self._file_undo_stack[:-20]
             return {"status": "moved", "src": str(src), "dest": str(dst)}
 
         if act == "sort_by_type":

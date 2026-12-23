@@ -35,6 +35,8 @@ class GeminiLiveClient(
     interface Listener {
         fun onSocketOpen(usingModel: String) {}
         fun onReady(usingModel: String)
+        fun onReconnecting(attempt: Int, maxAttempts: Int) {}
+        fun onMetrics(connectMs: Long, responseMs: Long) {}
         fun onAudioChunk(pcm24k: ByteArray)
         fun onInteractionStatus(status: String) {}
         fun onInterrupted()
@@ -49,6 +51,8 @@ class GeminiLiveClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val reconnectHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     @Volatile
     private var webSocket: WebSocket? = null
     @Volatile
@@ -61,9 +65,20 @@ class GeminiLiveClient(
     private var userClosed = false
     @Volatile
     private var activeModel = PRIMARY_MODEL
+    @Volatile
+    private var reconnectAttempts = 0
+    @Volatile
+    private var connectStartMs = 0L
+    @Volatile
+    private var connectLatencyMs = 0L
+    @Volatile
+    private var lastPromptMs = 0L
+    @Volatile
+    private var responseStartMs = 0L
 
     companion object {
         private const val TAG = "GliderLive"
+        private const val MAX_RECONNECTS = 4
         // Primary: gemini-4-live fast synchronous BLOCKING mode (works on Free & Paid tiers,
         // fires toolCall in < 1s without the upstream thinkingLevel=LOW filler-loop bug).
         private const val PRIMARY_MODEL = "models/gemini-4-live"
@@ -71,17 +86,42 @@ class GeminiLiveClient(
     }
 
     fun queueSizeBytes(): Long = webSocket?.queueSize() ?: 0L
+    fun lastMetrics(): Pair<Long, Long> = connectLatencyMs to responseStartMs
 
     fun connect() {
         userClosed = false
         triedFallback = false
+        reconnectAttempts = 0
         connectWithModel(PRIMARY_MODEL, enableThinking = false)
+    }
+
+    private fun isFatalAuthError(msg: String): Boolean {
+        val low = msg.lowercase()
+        return low.contains("api key") || low.contains("http 401") || low.contains("http 403") || low.contains("permission")
+    }
+
+    private fun scheduleReconnect(reason: String): Boolean {
+        if (userClosed || isFatalAuthError(reason) || reconnectAttempts >= MAX_RECONNECTS) {
+            return false
+        }
+        reconnectAttempts++
+        val delayMs = minOf(6000L, 1000L * (1L shl (reconnectAttempts - 1)))
+        Log.w(TAG, "Auto-reconnecting ($reconnectAttempts/$MAX_RECONNECTS) in ${delayMs}ms: $reason")
+        listener.onReconnecting(reconnectAttempts, MAX_RECONNECTS)
+        reconnectHandler.postDelayed({
+            if (!userClosed) {
+                triedFallback = false
+                connectWithModel(PRIMARY_MODEL, enableThinking = false)
+            }
+        }, delayMs)
+        return true
     }
 
     private fun connectWithModel(model: String, enableThinking: Boolean) {
         activeModel = model
         setupCompleted = false
         reportedError = false
+        connectStartMs = System.currentTimeMillis()
 
         val encodedKey = Uri.encode(apiKey.trim())
         val url =
@@ -91,8 +131,10 @@ class GeminiLiveClient(
         val request = Request.Builder().url(url).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                Log.d(TAG, "Socket open for $model")
+                connectLatencyMs = (System.currentTimeMillis() - connectStartMs).coerceAtLeast(1L)
+                Log.d(TAG, "Socket open for $model in ${connectLatencyMs}ms")
                 listener.onSocketOpen(model)
+                listener.onMetrics(connectLatencyMs, responseStartMs)
                 val payload = buildSetupPayload(model, enableThinking).toString()
                 ws.send(payload)
             }
@@ -108,10 +150,14 @@ class GeminiLiveClient(
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                 Log.w(TAG, "Closing $model code=$code reason=$reason setupDone=$setupCompleted")
                 ws.close(code, reason)
-                if (!userClosed && !setupCompleted && !triedFallback && code != 1000) {
+                if (ws !== webSocket) return
+                if (!userClosed && !setupCompleted && !triedFallback && code != 1000 && !isFatalAuthError(reason)) {
                     triedFallback = true
                     Log.w(TAG, "Falling back to $FALLBACK_MODEL (fast mode)")
                     connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                    return
+                }
+                if (!userClosed && setupCompleted && code != 1000 && scheduleReconnect(reason.ifBlank { "code $code" })) {
                     return
                 }
                 if (code != 1000 && !reportedError && !userClosed) {
@@ -121,14 +167,18 @@ class GeminiLiveClient(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== webSocket) return
                 val httpInfo = response?.let { "HTTP ${it.code}: ${it.message}" }
                 val msg = t.message?.takeIf { it.isNotBlank() } ?: httpInfo ?: "Connection failed"
                 Log.e(TAG, "Failure on $model: $msg", t)
 
-                if (!userClosed && !setupCompleted && !triedFallback) {
+                if (!userClosed && !setupCompleted && !triedFallback && !isFatalAuthError(msg)) {
                     triedFallback = true
                     Log.w(TAG, "Retrying with fallback $FALLBACK_MODEL")
                     connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                    return
+                }
+                if (!userClosed && scheduleReconnect(msg)) {
                     return
                 }
                 if (!reportedError && !userClosed) {
@@ -139,9 +189,10 @@ class GeminiLiveClient(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (ws !== webSocket) return // ignore superseded socket after fallback
-                if (!userClosed && !setupCompleted && !triedFallback && code != 1000) {
-                    return // fallback already triggered in onClosing
+                if (ws !== webSocket) return
+                if (!userClosed && code != 1000 && !isFatalAuthError(reason)) {
+                    if (!setupCompleted && !triedFallback) return
+                    if (setupCompleted && reconnectAttempts > 0 && reconnectAttempts <= MAX_RECONNECTS) return
                 }
                 if (code != 1000 && !reportedError && !userClosed) {
                     reportedError = true
@@ -356,7 +407,7 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "system_control",
-                    "Fast built-in Android plugin hub: volume_up, volume_down, volume_mute, volume_set (value=0..100), media_play_pause, media_next, media_prev, flashlight_on, flashlight_off, clipboard_get, clipboard_set (value=text), wifi_settings, bluetooth_settings, display_settings, calc (value=math expr), status (battery/RAM), list_plugins.",
+                    "Fast built-in Android plugin hub: volume_up, volume_down, volume_mute, volume_set (value=0..100), media_play_pause, media_next, media_prev, flashlight_on, flashlight_off, clipboard_get, clipboard_set (value=text), wifi_settings, bluetooth_settings, display_settings, calc (value=math expr), status (battery/RAM), history (recent action log & latency), list_plugins.",
                     mapOf(
                         "action" to prop("STRING", "Plugin action name"),
                         "value" to prop("STRING", "Optional value for volume_set, clipboard_set, calc")
@@ -482,12 +533,14 @@ class GeminiLiveClient(
     fun sendTextMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        lastPromptMs = System.currentTimeMillis()
         val payload = JSONObject().put("realtimeInput", JSONObject().put("text", clean))
         webSocket?.send(payload.toString())
     }
 
     // NOTE: Do NOT pass `scheduling` here — it causes an API error when thinkingLevel is LOW/MEDIUM/HIGH.
     fun sendToolResponse(callId: String, name: String, resultJson: JSONObject) {
+        lastPromptMs = System.currentTimeMillis()
         val payload = JSONObject().put(
             "toolResponse",
             JSONObject().put(
@@ -503,6 +556,15 @@ class GeminiLiveClient(
         webSocket?.send(payload.toString())
     }
 
+    private fun recordResponseStart() {
+        val start = lastPromptMs
+        if (start > 0L) {
+            lastPromptMs = 0L
+            responseStartMs = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            listener.onMetrics(connectLatencyMs, responseStartMs)
+        }
+    }
+
     private fun handleServerMessage(ws: WebSocket, raw: String, enableThinking: Boolean) {
         if (ws !== webSocket) return
         val json = try {
@@ -514,7 +576,7 @@ class GeminiLiveClient(
         json.optJSONObject("error")?.let { err ->
             val msg = err.optString("message", "Gemini Live error")
             Log.e(TAG, "Server error on $activeModel: $msg")
-            if (!userClosed && !setupCompleted && !triedFallback) {
+            if (!userClosed && !setupCompleted && !triedFallback && !isFatalAuthError(msg)) {
                 triedFallback = true
                 connectWithModel(FALLBACK_MODEL, enableThinking = false)
                 return
@@ -528,6 +590,7 @@ class GeminiLiveClient(
 
         if (json.has("setupComplete")) {
             setupCompleted = true
+            reconnectAttempts = 0
             Log.d(TAG, "Setup complete on $activeModel (thinking=$enableThinking)")
             listener.onReady(activeModel)
             return
@@ -546,6 +609,7 @@ class GeminiLiveClient(
                     val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
                     val b64 = inline?.optString("data")
                     if (!b64.isNullOrEmpty()) {
+                        recordResponseStart()
                         listener.onAudioChunk(Base64.decode(b64, Base64.DEFAULT))
                     }
                 }
@@ -558,6 +622,7 @@ class GeminiLiveClient(
                 val id = c.optString("id")
                 val name = c.optString("name")
                 val args = c.optJSONObject("args") ?: JSONObject()
+                recordResponseStart()
                 Log.d(TAG, "ToolCall: $name args=$args")
                 listener.onToolCall(id, name, args)
             }
@@ -566,7 +631,17 @@ class GeminiLiveClient(
 
     fun close() {
         userClosed = true
-        webSocket?.close(1000, "User stopped session")
+        reconnectHandler.removeCallbacksAndMessages(null)
+        val ws = webSocket
         webSocket = null
+        if (ws != null) {
+            try {
+                if (!ws.close(1000, "User stopped session")) {
+                    ws.cancel()
+                }
+            } catch (_: Exception) {
+                try { ws.cancel() } catch (_: Exception) {}
+            }
+        }
     }
 }
