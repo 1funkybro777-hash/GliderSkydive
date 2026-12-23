@@ -22,7 +22,9 @@ from typing import Optional, Tuple
 import requests
 from PIL import Image
 
-GROUNDING_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
+from model_manager import MODEL_MANAGER, rest_thinking_config
+
+GROUNDING_MODELS = ("gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
 
 
 def _img_to_jpeg_b64(img: Image.Image, max_width: int = 1280, quality: int = 84) -> str:
@@ -42,30 +44,41 @@ def _call_grounding_json(
     prompt: str,
     timeout: float = 10.0,
 ) -> Tuple[Optional[dict], str]:
-    body = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {"inlineData": {"mimeType": "image/jpeg", "data": jpeg_b64}},
-                ],
-            }
-        ],
-        "generationConfig": {
+    encoded_key = urllib.parse.quote(api_key.strip(), safe="")
+    candidates = MODEL_MANAGER.pick_candidates("rest") or list(GROUNDING_MODELS)
+    last_err = "grounding_failed"
+    last_reason = ""
+    tried_prev = ""
+    for model in candidates:
+        gen_cfg = {
             "temperature": 0.0,
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }
-    encoded_key = urllib.parse.quote(api_key.strip(), safe="")
-    last_err = "grounding_failed"
-    for model in GROUNDING_MODELS:
+        }
+        think_cfg = rest_thinking_config(model, MODEL_MANAGER.get_spec(model))
+        if think_cfg is not None:
+            gen_cfg["thinkingConfig"] = think_cfg
+        body = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inlineData": {"mimeType": "image/jpeg", "data": jpeg_b64}},
+                    ],
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={encoded_key}"
             resp = requests.post(url, json=body, timeout=timeout)
             if not resp.ok:
+                kind, reason = MODEL_MANAGER.mark_error("rest", model, resp.status_code, resp.text[:200])
                 last_err = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"
+                last_reason = f"{MODEL_MANAGER.display_name(model)} {reason}"
+                if kind == "fatal":
+                    return None, last_err
+                tried_prev = model
                 continue
             data = resp.json()
             text = (
@@ -76,16 +89,27 @@ def _call_grounding_json(
             )
             if not text:
                 last_err = f"{model} empty response"
+                tried_prev = model
                 continue
             cleaned = text.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
             parsed = json.loads(cleaned)
             if isinstance(parsed, dict):
+                if tried_prev:
+                    MODEL_MANAGER.mark_active("rest", model, last_reason or f"{tried_prev} fallback")
+                else:
+                    MODEL_MANAGER.mark_active("rest", model)
                 return parsed, model
             last_err = f"{model} non-object JSON"
+            tried_prev = model
         except Exception as exc:
+            kind, reason = MODEL_MANAGER.mark_error("rest", model, None, str(exc))
             last_err = f"{model} error: {exc}"
+            last_reason = f"{MODEL_MANAGER.display_name(model)} {reason}"
+            if kind == "fatal":
+                return None, last_err
+            tried_prev = model
     return None, last_err
 
 

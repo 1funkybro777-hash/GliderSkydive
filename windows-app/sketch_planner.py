@@ -12,9 +12,10 @@ from typing import List, Optional, Tuple
 
 import requests
 
+from model_manager import MODEL_MANAGER, rest_thinking_config
 from shape_math import Stroke
 
-MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
+MODELS = ("gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
 
 
 def generate_complex_strokes(
@@ -35,25 +36,35 @@ def generate_complex_strokes(
         'Return STRICT JSON ONLY:\n{"strokes":[[{"x":500,"y":200},{"x":600,"y":400}]]}'
     )
 
-    body = {
-        "systemInstruction": {"parts": [{"text": system_text}]},
-        "contents": [{"role": "user", "parts": [{"text": f"Draw: {description}"}]}],
-        "generationConfig": {
+    encoded_key = urllib.parse.quote(api_key.strip(), safe="")
+    candidates = MODEL_MANAGER.pick_candidates("rest") or list(MODELS)
+    last_error = "sketch_failed"
+    last_reason = ""
+    tried_prev = ""
+
+    for model in candidates:
+        gen_cfg = {
             "temperature": 0.25,
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }
-
-    encoded_key = urllib.parse.quote(api_key.strip(), safe="")
-    last_error = "sketch_failed"
-
-    for model in MODELS:
+        }
+        think_cfg = rest_thinking_config(model, MODEL_MANAGER.get_spec(model))
+        if think_cfg is not None:
+            gen_cfg["thinkingConfig"] = think_cfg
+        body = {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": [{"role": "user", "parts": [{"text": f"Draw: {description}"}]}],
+            "generationConfig": gen_cfg,
+        }
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={encoded_key}"
             resp = requests.post(url, json=body, timeout=12)
             if not resp.ok:
+                kind, reason = MODEL_MANAGER.mark_error("rest", model, resp.status_code, resp.text[:200])
                 last_error = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"
+                last_reason = f"{MODEL_MANAGER.display_name(model)} {reason}"
+                if kind == "fatal":
+                    return [], last_error
+                tried_prev = model
                 continue
             data = resp.json()
             text = (
@@ -64,6 +75,7 @@ def generate_complex_strokes(
             )
             if not text:
                 last_error = f"{model} returned empty text"
+                tried_prev = model
                 continue
             strokes = _parse_strokes(text, cx, cy, rx, ry)
             if strokes:
@@ -72,10 +84,20 @@ def generate_complex_strokes(
                     strokes = drawing_plugin.smooth_strokes(strokes, samples_per_seg=3)
                 except Exception:
                     pass
+                if tried_prev:
+                    MODEL_MANAGER.mark_active("rest", model, last_reason or f"{tried_prev} fallback")
+                else:
+                    MODEL_MANAGER.mark_active("rest", model)
                 return strokes, None
             last_error = f"{model} returned 0 valid strokes"
+            tried_prev = model
         except Exception as exc:
+            kind, reason = MODEL_MANAGER.mark_error("rest", model, None, str(exc))
             last_error = f"{model} error: {exc}"
+            last_reason = f"{MODEL_MANAGER.display_name(model)} {reason}"
+            if kind == "fatal":
+                return [], last_error
+            tried_prev = model
 
     return [], last_error
 

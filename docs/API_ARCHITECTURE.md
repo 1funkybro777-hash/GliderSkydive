@@ -1,6 +1,6 @@
 # Glider — API & Architecture Guide
 
-Glider is a dual-platform autonomous AI agent (**Android** + **Windows**) powered by **Google Gemini APIs** (not GPT-6). Both apps use a clean, minimal overlay (clickable red `● 00:00` stop pill, full-screen click-through vector canvas, gliding cursor bubble) and share the same low-latency architecture: a **real-time Gemini Live WebSocket** for voice + vision + tool orchestration, paired with **low-latency Gemini REST calls** (`thinkingBudget: 0`) for pinpoint click grounding and custom vector drawing.
+Glider is a dual-platform autonomous AI agent (**Android** + **Windows**) powered by **Google Gemini APIs** (not GPT-6). Both apps use a clean, minimal overlay (clickable red `● 00:00` stop pill, full-screen click-through vector canvas, gliding cursor bubble) and share the same low-latency dual-track architecture managed by **`ModelManager`**: a **real-time Gemini Live WebSocket** for voice + vision + tool orchestration, paired with **low-latency Gemini REST calls** (`thinkingLevel: "minimal"` / `"low"`) for pinpoint click grounding, verification, and custom vector drawing.
 
 ---
 
@@ -17,8 +17,8 @@ flowchart LR
     end
 
     subgraph Google["Google Gemini API (v1beta)"]
-        WS["BidiGenerateContent (WebSocket)\nPrimary: models/gemini-4-live\nFallback: models/gemini-live-1"]
-        REST["generateContent (REST)\n1. gemini-3.5-flash-lite\n2. gemini-3.8-flash (Win)\n3. gemini-helium"]
+        WS["BidiGenerateContent (WebSocket)\n1. gemini-4-live  2. gemini-live-1\n3. gemini-3.8-live  4. gemini-3.1-flash-live-preview"]
+        REST["generateContent (REST)\n1. gemini-helium  2. gemini-4-hydrogen\n3. gemini-3.5-flash-lite  4. gemini-3.8-flash"]
     end
 
     MIC -->|"realtimeInput.audio"| WS
@@ -26,13 +26,14 @@ flowchart LR
     TXT -->|"realtimeInput.text"| WS
     WS -->|"24 kHz PCM audio"| UI
     WS -->|"toolCall (BLOCKING)"| ACT
-    ACT -->|"unlabeled icon / canvas / sketch"| REST
+    ACT -->|"unlabeled icon / verify / canvas / sketch"| REST
     REST -->|"JSON box_2d or strokes"| ACT
     ACT -->|"toolResponse + fresh screen"| WS
 ```
 
 | Layer | Android (`android-app/`) | Windows (`windows-app/`) |
 | :--- | :--- | :--- |
+| **Model Registry & Fallback** | [`ModelManager.kt`](../android-app/app/src/main/java/com/glider/agent/ModelManager.kt) | [`model_manager.py`](../windows-app/model_manager.py) |
 | **Live WebSocket Client** | [`GeminiLiveClient.kt`](../android-app/app/src/main/java/com/glider/agent/GeminiLiveClient.kt) (OkHttp) | [`live_agent.py`](../windows-app/live_agent.py) (`websockets` + `asyncio`) |
 | **REST Grounder & Sketcher** | [`GeminiPlannerClient.kt`](../android-app/app/src/main/java/com/glider/agent/GeminiPlannerClient.kt) (OkHttp) | [`vision_grounder.py`](../windows-app/vision_grounder.py), [`sketch_planner.py`](../windows-app/sketch_planner.py) (`requests`) |
 | **Screen Capture** | `MediaProjection` + `ImageReader` (`720px` adaptive JPEG) | `mss` + `PIL.ImageGrab` fallback (`Auto` 960–1920px / `Native` up to 2560px) |
@@ -50,13 +51,26 @@ flowchart LR
 wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<URL_ENCODED_GEMINI_API_KEY>
 ```
 
-### Model Selection & Fallback Strategy
+### Model Selection, Compatibility & Automatic Fallback
 
-| Priority | Model ID | Mode | Purpose |
+> **Verified API Surface Split (Google AI Studio docs, Dec 2026):**
+> **`gemini-helium` and `gemini-4-hydrogen` do NOT support `BidiGenerateContent` WebSocket or audio streaming.** Glider strictly enforces two separate tracks in `ModelManager` so REST-only models are rejected on the Live WS track rather than crashing mid-session.
+
+| Priority | Live WS Model ID | Mode & Capabilities | Notes |
 | :--- | :--- | :--- | :--- |
-| **Primary** | `models/gemini-4-live` | Fast synchronous `BLOCKING` (`thinkingConfig` omitted) | Default on **both** Android and Windows. Works on Free & Paid tiers; emits valid `toolCall` in `< 1 s`. |
-| **Fallback** | `models/gemini-live-1` | Fast synchronous `BLOCKING` (`thinkingConfig` omitted) | Automatic 1-shot retry if primary setup fails or closes before `setupComplete`. |
-| **Opt-in (Windows only)** | `models/gemini-4-live` | `thinkingConfig: { thinkingLevel: "LOW" }` + `NON_BLOCKING` | Behind the **Thinking Mode (Beta)** checkbox (**OFF by default**). |
+| **Primary** | `models/gemini-4-live` | Fast `BLOCKING` (`thinkingConfig` omitted by default); audio, video, tools, optional `thinkingLevel` | Default on **both** Android and Windows (Free & Paid tiers). |
+| **Fallback 1** | `models/gemini-live-1` | GA upgrade; audio, video, tools, optional `thinkingLevel`; **user-only `realtimeInput.text` seeding** | Separate RPM/TPM quota bucket; does not accept `role: "model"` history turns on Bidi WS. |
+| **Fallback 2** | `models/gemini-3.8-live` | Previous-gen Live WS; audio, video, tools (**no `thinkingLevel`**) | 30 preset voices. |
+| **Fallback 3** | `models/gemini-3.1-flash-live-preview` | Legacy preview; audio, **sync `BLOCKING` tools only**, no video | Scheduled shutdown March 31, 2027. |
+| **Opt-in (Windows only)** | `models/gemini-4-live` / `gemini-live-1` | `thinkingConfig: { thinkingLevel: "LOW" }` + `NON_BLOCKING` | Behind **Thinking Mode (Beta)** checkbox (**OFF by default**); automatically downgraded on models without `thinkingLevel` / async tools. |
+
+- **Error classification**:
+  - `fatal` (`401`, `403`, `API_KEY_INVALID`, `PERMISSION_DENIED`) → **Stops immediately with clear error** (never loops across fallback models).
+  - `quota` (`429`, `RESOURCE_EXHAUSTED`, rate limit) → `90 s` cooldown (`300 s` if daily/RPD) + automatic switch to next configured model.
+  - `unsupported` (`404`, not found / unsupported) → `600 s` cooldown + marked unavailable + switch.
+  - `temporary` (`500`/`502`/`503`/`504`, WS `1011`/`1013`, timeout, overloaded) → `30 s` cooldown + switch.
+- **Context preservation & auto-return**: Switching mid-session (manual, quota fallback, or `goAway` rotation) reconnects cleanly with a compact non-sensitive user-role `realtimeInput.text` summary of recent turns/tools. When idle (`inFlightTool == 0`) and cooldown expires (after `25 s`), Glider automatically returns to the user's preferred primary model if **Auto-return to primary** is ON.
+- **Availability probe**: **Check Models** calls `GET /v1beta/models?pageSize=100` using the user's encrypted API key to verify which configured models exist on that key.
 
 > **Why Thinking Mode is OFF by default (Dec 18–19, 2026 upstream Live API bug):**
 > On `BidiGenerateContent`, combining `thinkingConfig.thinkingLevel` (`"LOW" | "MEDIUM" | "HIGH"`) with `"behavior": "NON_BLOCKING"` causes **both** `models/gemini-live-1` and `models/gemini-4-live` to emit repeated `IN_PROGRESS` filler speech without emitting any `toolCall`. Omitting `thinkingConfig` and declaring explicit `"behavior": "BLOCKING"` eliminates the loop and restores sub-second tool execution.
@@ -102,7 +116,7 @@ Sent immediately on WebSocket `onOpen`:
 | :--- | :--- | :--- | :--- |
 | Client → Server | `realtimeInput.audio` | `mimeType: "audio/pcm;rate=16000"`, base64 int16 mono | Suppressed locally when `micMuted` is true (saves quota). |
 | Client → Server | `realtimeInput.video` | `mimeType: "image/jpeg"`, base64 | RAM-only; never written to disk. Adaptive resolution/quality. |
-| Client → Server | `realtimeInput.text` | UTF-8 string | Mid-session typing without interrupting the live session. |
+| Client → Server | `realtimeInput.text` | UTF-8 string | Mid-session typing & model-switch context carry-over. |
 | Server → Client | `serverContent.modelTurn.parts[].inlineData.data` | base64 24 kHz int16 mono PCM | Spoken reply audio; flushed immediately on `serverContent.interrupted`. |
 | Server → Client | `toolCall.functionCalls[]` | `{ id, name, args }` | Both text and binary WebSocket frames (`bytes.utf8()`) are parsed. |
 | Client → Server | `toolResponse.functionResponses[]` | `{ id, name, response }` | `scheduling` is omitted so the wire payload works in both modes. |
@@ -115,7 +129,7 @@ Sent immediately on WebSocket `onOpen`:
 
 ## 3. Gemini REST API (`generateContent` v1beta)
 
-Used strictly on demand for high-precision click coordinates, drawing canvas detection, and arbitrary AI vector sketches.
+Used strictly on demand for high-precision click coordinates, visual outcome verification, drawing canvas detection, and arbitrary AI vector sketches.
 
 ### Endpoint
 
@@ -123,32 +137,38 @@ Used strictly on demand for high-precision click coordinates, drawing canvas det
 POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key=<URL_ENCODED_GEMINI_API_KEY>
 ```
 
-### Model Fallback Order
+### Default REST Model Fallback Order (User-Configurable in Model Settings)
 
-- **Windows** (`vision_grounder.py`, `sketch_planner.py`):
-  `gemini-3.5-flash-lite` → `gemini-3.8-flash` → `gemini-helium`
-- **Android** (`GeminiPlannerClient.kt`):
-  `gemini-3.5-flash-lite` → `gemini-helium`
+Both **Windows** ([`vision_grounder.py`](../windows-app/vision_grounder.py), [`sketch_planner.py`](../windows-app/sketch_planner.py)) and **Android** ([`GeminiPlannerClient.kt`](../android-app/app/src/main/java/com/glider/agent/GeminiPlannerClient.kt)) use `ModelManager.pickCandidates(REST)`:
+
+| Priority | Model ID | Fastest Valid `thinkingLevel` | Notes |
+| :--- | :--- | :--- | :--- |
+| **Primary** | `gemini-helium` | `"minimal"` | Default REST model (vision, JSON, verify, sketch). No Live WS audio. |
+| **Fallback 1** | `gemini-4-hydrogen` | `"low"` *(does not support `"minimal"`)* | Automatic fallback on Helium quota (`429`) or temporary errors. No Live WS audio. |
+| **Fallback 2** | `gemini-3.5-flash-lite` | `"minimal"` | Ultra-fast sub-second fallback. |
+| **Fallback 3** | `gemini-3.8-flash` | `"low"` | Secondary flash fallback. |
+| **Custom models** | user-defined ID | *omitted* | Added via **Models & Fallback → Add custom model**. |
 
 ### Key Configuration
 
-Every REST helper explicitly sets:
+`ModelManager.restThinkingConfig(model)` emits the exact lowest supported `thinkingLevel` (instead of legacy `thinkingBudget: 0`, which conflicts on Gemini 4 models):
 
 ```json
 "generationConfig": {
   "temperature": 0.0,
   "responseMimeType": "application/json",
-  "thinkingConfig": { "thinkingBudget": 0 }
+  "thinkingConfig": { "thinkingLevel": "minimal" }
 }
 ```
 
-(`temperature` is `0.2` on Android / `0.25` on Windows for creative vector sketch planning.) Disabling thinking budget (`0`) prevents 4–10 second reasoning stalls and keeps clicks/sketches in the **~0.35–0.8 s** range.
+(`temperature` is `0.2` on Android / `0.25` on Windows for creative vector sketch planning; `thinkingLevel` switches to `"low"` for `gemini-4-hydrogen` and `gemini-3.8-flash`, or is omitted for custom models.)
 
 ### REST Operations
 
 | Operation | Platform | Input | Output Schema | Accuracy & Speed Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **`locate_target` / `locateTarget`** | Both | Full-screen JPEG (`1280px q84` on Win, `720px` adaptive on Android) + target description | `{"found": true, "label": "...", "box_2d": [ymin, xmin, ymax, xmax]}` (`0..1000`) | **Single-pass by default.** On Windows, Pass 2 zoom-crop (upscaled up to `800px`, `960px q88`, `timeout=6s`) triggers **only** for microscopic icons (`bw < 48` or `bh < 34` px). On Android, `tap_target` tries `0 ms` Accessibility text/contentDescription match **first**, calling REST only for unlabeled icons. |
+| **`verify_screen` / `verifyScreen`** | Both | Full-screen JPEG + expectation string | `{"verified": true, "confidence": 0.9, "reason": "..."}` | Single-pass visual check exposed as `verify_action` tool. |
 | **`detect_canvas_bounds`** | Windows | `1280px q80` JPEG | `{"found": true, "box_2d": [ymin, xmin, ymax, xmax]}` | Finds blank canvas inside MS Paint / Whiteboard / Excalidraw so drawn strokes never hit toolbars or taskbar. |
 | **`generate_complex_strokes` / `generateComplexDrawingStrokes`** | Both | Text prompt (used only when shape is not in built-in parametric templates) | `{"strokes": [[{"x": 500, "y": 200}, ...]]}` (`0..1000`) | Built-in exact math templates (`circle`, `heart`, `star`, `house`, `car`, `cat`, `rocket`, etc.) run locally in **`0 ms`**. REST is only called for arbitrary custom requests (e.g., `"sports bike"`, `"castle"`). |
 

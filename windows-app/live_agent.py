@@ -37,6 +37,7 @@ from desktop_actions import (
     is_mute_hotkey_pressed,
 )
 from key_store import _config_dir
+from model_manager import MODEL_MANAGER, full_model_name, normalize_model_id
 from plugins import drawing_plugin, list_plugins, load_user_plugins, system_plugin, uia_plugin
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
@@ -429,6 +430,7 @@ class GliderLiveAgent(QObject):
     log_event = Signal(str)
     stats_changed = Signal(dict)
     history_changed = Signal(list)
+    model_switched = Signal(str, str)
 
     def __init__(
         self,
@@ -466,7 +468,15 @@ class GliderLiveAgent(QObject):
         self._text_queue: "queue.Queue[str]" = queue.Queue()
         self._audio_out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=120)
         self._playback_clear = threading.Event()
-        self._active_model = PRIMARY_MODEL
+        self._playback_started = False
+        self._active_model = full_model_name(MODEL_MANAGER.config.live_primary) or PRIMARY_MODEL
+        self._switch_requested: Optional[Tuple[str, str]] = None
+        self._mid_session_error: Optional[str] = None
+        self._go_away_requested = False
+        self._in_flight_tool = False
+        self._is_idle = True
+        self._last_switch_t = 0.0
+        self._context_log: List[str] = []
         self._frames_sent = 0
         self._frames_skipped = 0
         self._tools_called = 0
@@ -486,6 +496,30 @@ class GliderLiveAgent(QObject):
         self._is_typing_now = False
         self._double_esc = DoubleEscDetector(0.65)
         self._session_start_t = 0.0
+
+    def _record_context(self, note: str) -> None:
+        clean = (note or "").strip()[:120]
+        if not clean:
+            return
+        with self._history_lock:
+            self._context_log.append(clean)
+            if len(self._context_log) > 12:
+                del self._context_log[:-12]
+
+    def _context_summary(self) -> str:
+        with self._history_lock:
+            return " | ".join(self._context_log[-8:])
+
+    def request_model_switch(self, model_id: str, reason: str = "Manual selection") -> Tuple[bool, str]:
+        ok, info = MODEL_MANAGER.set_primary("live", model_id, reason)
+        if not ok:
+            return False, info
+        mid = normalize_model_id(model_id)
+        MODEL_MANAGER.clear_cooldown(mid)
+        if self.is_running:
+            self._switch_requested = (mid, reason)
+            self._log(f"Manual model switch requested -> {MODEL_MANAGER.display_name(mid)} ({reason})")
+        return True, mid
 
     def _normalize_status(self, status: str) -> str:
         s = (status or "").strip().lower()
@@ -751,6 +785,7 @@ class GliderLiveAgent(QObject):
     def send_text(self, text: str) -> None:
         t = text.strip()
         if t and not self._stop_event.is_set():
+            self._record_context(f"User: {t[:90]}")
             self._text_queue.put(t)
             self.bubble_changed.emit(f"Sent: {t[:22]}")
 
@@ -778,44 +813,138 @@ class GliderLiveAgent(QObject):
     async def _session_entry(self) -> None:
         self._send_lock = asyncio.Lock()
         mode_str = "thinking_LOW" if self.thinking_mode else "fast_BLOCKING"
+        chain = MODEL_MANAGER.ordered_chain("live")
         self._log(
-            f"Session start | mode={mode_str} | screen={self.actions.screen_w}x{self.actions.screen_h} "
+            f"Session start | mode={mode_str} | models={' -> '.join(chain)} | screen={self.actions.screen_w}x{self.actions.screen_h} "
             f"| admin={is_admin()} | teaching={self.teaching_mode} | share_screen={self.share_screen}"
         )
-        attempt = 0
-        max_reconnects = 4
+        rounds = 0
+        max_rounds = 3
+        tried_this_round: set[str] = set()
+        prev_model_id = ""
+        switch_reason = ""
+        carry_context = False
+
         while not self._stop_event.is_set():
-            ok, fatal_auth = await self._connect_and_loop(PRIMARY_MODEL, enable_thinking=self.thinking_mode)
+            # Manual or auto-return switch requested while running
+            pending_sw = self._switch_requested
+            if pending_sw is not None:
+                self._switch_requested = None
+                target_id, sw_reason = pending_sw
+                tried_this_round.clear()
+                candidates = [target_id]
+                switch_reason = sw_reason
+                carry_context = bool(prev_model_id)
+            else:
+                candidates = MODEL_MANAGER.pick_candidates("live", exclude=tried_this_round)
+
+            if not candidates:
+                rounds += 1
+                if rounds >= max_rounds:
+                    msg = (
+                        f"All configured Live models are exhausted or unavailable "
+                        f"({', '.join(MODEL_MANAGER.ordered_chain('live'))}). "
+                        f"Last reason: {switch_reason or 'connection failed'}."
+                    )
+                    self._log(msg)
+                    self.error_occurred.emit(msg)
+                    break
+                tried_this_round.clear()
+                delay = min(8.0, 2.0 ** rounds)
+                self._reconnects += 1
+                self._emit_stats()
+                self.bubble_changed.emit(f"Retrying in {int(delay)}s...")
+                self._log(f"All candidates failed this round; retrying in {delay:.1f}s ({rounds}/{max_rounds})")
+                for _ in range(int(delay * 10)):
+                    if self._stop_event.is_set() or self._switch_requested is not None:
+                        break
+                    await asyncio.sleep(0.1)
+                continue
+
+            model_id = candidates[0]
+            tried_this_round.add(model_id)
+            spec = MODEL_MANAGER.get_spec(model_id)
+            # Respect real model capabilities: never send thinkingLevel to models that reject it.
+            eff_thinking = bool(
+                self.thinking_mode
+                and (spec is None or spec.supports_thinking_level)
+                and not (spec and spec.sync_tools_only)
+            )
+            was_fallback = bool(prev_model_id and prev_model_id != model_id)
+            if was_fallback:
+                self.bubble_changed.emit(f"Switch -> {MODEL_MANAGER.display_name(model_id)[:14]}")
+                self._log(
+                    f"Model switch: {MODEL_MANAGER.display_name(prev_model_id)} -> "
+                    f"{MODEL_MANAGER.display_name(model_id)} | reason={switch_reason or 'fallback'}"
+                )
+
+            ok, fatal_auth, err_msg, was_switch = await self._connect_and_loop(
+                model_id=model_id,
+                enable_thinking=eff_thinking,
+                carry_context=carry_context or was_fallback,
+                prev_model_id=prev_model_id,
+                reason=switch_reason,
+            )
             if self._stop_event.is_set() or fatal_auth:
                 break
-            if not ok:
-                self.bubble_changed.emit("Switching model...")
-                self._log(f"Falling back to {FALLBACK_MODEL} (fast_BLOCKING)")
-                ok2, fatal_auth2 = await self._connect_and_loop(FALLBACK_MODEL, enable_thinking=False)
-                if self._stop_event.is_set() or fatal_auth2:
+            if was_switch:
+                prev_model_id = model_id
+                carry_context = True
+                rounds = 0
+                continue
+            if err_msg:
+                kind, reason = MODEL_MANAGER.mark_error("live", model_id, None, err_msg)
+                switch_reason = f"{MODEL_MANAGER.display_name(model_id)} {reason}"
+                if kind == "fatal":
+                    self.error_occurred.emit(err_msg)
                     break
-                if ok2:
-                    attempt = 0
-                    continue
-            attempt += 1
-            if attempt > max_reconnects:
-                self.error_occurred.emit("Disconnected after multiple reconnect attempts.")
-                break
-            delay = min(6.0, 2.0 ** (attempt - 1))
-            self._reconnects += 1
-            self._emit_stats()
-            self.bubble_changed.emit(f"Reconnecting ({attempt}/{max_reconnects})...")
-            self._log(f"Auto-reconnecting in {delay:.1f}s (attempt {attempt}/{max_reconnects})")
-            for _ in range(int(delay * 10)):
-                if self._stop_event.is_set():
-                    return
-                await asyncio.sleep(0.1)
+                prev_model_id = model_id
+                carry_context = True
+                self._reconnects += 1
+                self._emit_stats()
+                continue
+            if ok and self._go_away_requested:
+                self._go_away_requested = False
+                tried_this_round.clear()
+                prev_model_id = model_id
+                switch_reason = "Server rotation (GoAway)"
+                carry_context = True
+                continue
+            if ok:
+                # Session dropped cleanly or after network blip — try reconnecting once more preserving context
+                rounds += 1
+                if rounds >= max_rounds:
+                    self.error_occurred.emit("Disconnected after multiple reconnect attempts.")
+                    break
+                tried_this_round.clear()
+                prev_model_id = model_id
+                switch_reason = "Connection dropped"
+                carry_context = True
+                delay = min(6.0, 2.0 ** (rounds - 1))
+                self._reconnects += 1
+                self._emit_stats()
+                self.bubble_changed.emit(f"Reconnecting ({rounds}/{max_rounds})...")
+                for _ in range(int(delay * 10)):
+                    if self._stop_event.is_set() or self._switch_requested is not None:
+                        break
+                    await asyncio.sleep(0.1)
 
-    async def _connect_and_loop(self, model: str, enable_thinking: bool) -> Tuple[bool, bool]:
+    async def _connect_and_loop(
+        self,
+        model_id: str,
+        enable_thinking: bool,
+        carry_context: bool = False,
+        prev_model_id: str = "",
+        reason: str = "",
+    ) -> Tuple[bool, bool, str, bool]:
+        model = full_model_name(model_id)
         encoded = urllib.parse.quote(self.api_key, safe="")
         url = f"{WS_ENDPOINT}?key={encoded}"
         setup_done = False
         fatal_auth = False
+        last_err = ""
+        self._mid_session_error = None
+        self._go_away_requested = False
         self._active_model = model
         self._emit_stats()
         t_conn = time.monotonic()
@@ -840,26 +969,53 @@ class GliderLiveAgent(QObject):
                 msg = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
                 if "error" in msg:
                     err_msg = msg["error"].get("message", "Setup error")
+                    err_code = msg["error"].get("code")
                     self._log(f"Setup error on {model}: {err_msg}")
-                    low = err_msg.lower()
-                    if "api key" in low or "invalid" in low or "permission" in low or "401" in low or "403" in low:
-                        fatal_auth = True
+                    kind, classified = MODEL_MANAGER.mark_error("live", model_id, err_code, err_msg)
+                    if kind == "fatal":
                         self.error_occurred.emit(err_msg)
-                    elif model == FALLBACK_MODEL:
-                        self.error_occurred.emit(err_msg)
-                    return False, fatal_auth
+                        return False, True, err_msg, False
+                    return False, False, f"{err_msg} ({classified})", False
                 if "setupComplete" not in msg:
-                    self._log(f"Unexpected setup response on {model}: {str(msg)[:140]}")
-                    return False, False
+                    err_msg = f"Unexpected setup response on {model}: {str(msg)[:140]}"
+                    self._log(err_msg)
+                    return False, False, err_msg, False
 
                 setup_done = True
                 self._last_sent_img = None
+                self._last_switch_t = time.monotonic()
+                MODEL_MANAGER.mark_active("live", model_id, reason or ("Ready" if not prev_model_id else "Fallback active"))
+                if prev_model_id and prev_model_id != model_id:
+                    self.model_switched.emit(MODEL_MANAGER.display_name(model_id), reason or "Automatic fallback")
                 self._log(f"Ready on {model}")
                 self._emit_stats()
-                self.bubble_changed.emit("Teaching Mode" if self.teaching_mode else "Listening")
+                self.bubble_changed.emit(
+                    f"Active: {MODEL_MANAGER.display_name(model_id)[:14]}"
+                    if prev_model_id and prev_model_id != model_id
+                    else ("Teaching Mode" if self.teaching_mode else "Listening")
+                )
 
-                playback_thread = threading.Thread(target=self._audio_playback_loop, daemon=True)
-                playback_thread.start()
+                # Carry compact non-sensitive context across model switches using user-role text
+                # (compatible with gemini-live-1, gemini-4-live, gemini-3.8-live & 3.1-flash-live-preview).
+                if carry_context:
+                    ctx = self._context_summary()
+                    if ctx:
+                        try:
+                            await self._send_json(ws, {
+                                "realtimeInput": {
+                                    "text": (
+                                        f"[Session continued from {MODEL_MANAGER.display_name(prev_model_id)} "
+                                        f"to {MODEL_MANAGER.display_name(model_id)}. Recent context: {ctx}. "
+                                        "Continue helping naturally without greeting again.]"
+                                    )
+                                }
+                            })
+                        except Exception:
+                            pass
+
+                if not self._playback_started:
+                    self._playback_started = True
+                    threading.Thread(target=self._audio_playback_loop, daemon=True).start()
 
                 tasks = [
                     asyncio.create_task(self._recv_loop(ws)),
@@ -869,7 +1025,30 @@ class GliderLiveAgent(QObject):
                 if self.share_screen:
                     tasks.append(asyncio.create_task(self._screen_sender_loop(ws)))
 
+                was_switch = False
+                last_return_check = time.monotonic()
                 while not self._stop_event.is_set():
+                    if self._switch_requested is not None:
+                        was_switch = True
+                        break
+                    if self._go_away_requested:
+                        break
+                    now_m = time.monotonic()
+                    if (
+                        now_m - last_return_check >= 5.0
+                        and self._is_idle
+                        and not self._in_flight_tool
+                        and (now_m - self._last_switch_t) >= 25.0
+                    ):
+                        last_return_check = now_m
+                        ret_model = MODEL_MANAGER.should_auto_return("live", model_id)
+                        if ret_model:
+                            self._switch_requested = (
+                                ret_model,
+                                f"{MODEL_MANAGER.display_name(ret_model)} available again (auto-return)",
+                            )
+                            was_switch = True
+                            break
                     if is_kill_hotkey_pressed():
                         self._log("Emergency stop hotkey (Ctrl+Shift+X) pressed")
                         self._stop_event.set()
@@ -887,22 +1066,26 @@ class GliderLiveAgent(QObject):
                         for t in done:
                             exc = t.exception() if not t.cancelled() else None
                             if exc is not None:
+                                last_err = str(exc)
                                 self._log(f"Task error: {exc}")
                         break
                     await asyncio.sleep(0.08)
 
                 for t in tasks:
                     t.cancel()
-                return True, False
+                if self._mid_session_error:
+                    last_err = self._mid_session_error
+                    self._mid_session_error = None
+                return setup_done, False, last_err, was_switch
         except Exception as exc:
             msg = str(exc)
-            low = msg.lower()
-            if "401" in low or "403" in low or "api key" in low:
+            kind, _ = MODEL_MANAGER.mark_error("live", model_id, None, msg)
+            if kind == "fatal":
                 fatal_auth = True
             self._log(f"Connection error on {model}: {msg}")
-            if not self._stop_event.is_set() and (fatal_auth or model == FALLBACK_MODEL):
+            if not self._stop_event.is_set() and fatal_auth:
                 self.error_occurred.emit(msg)
-            return setup_done, fatal_auth
+            return setup_done, fatal_auth, msg, False
 
     async def _recv_loop(self, ws) -> None:
         while not self._stop_event.is_set():
@@ -913,10 +1096,15 @@ class GliderLiveAgent(QObject):
             except Exception:
                 continue
 
+            if "goAway" in msg:
+                self._log("Server sent GoAway; reconnecting cleanly with context")
+                self._go_away_requested = True
+                return
+
             if "error" in msg:
                 err_msg = msg["error"].get("message", "Gemini Live error")
                 self._log(f"Server error: {err_msg}")
-                self.error_occurred.emit(err_msg)
+                self._mid_session_error = err_msg
                 return
 
             sc = msg.get("serverContent")
@@ -925,9 +1113,13 @@ class GliderLiveAgent(QObject):
                     self._playback_clear.set()
                 status = sc.get("interactionStatus", "")
                 if status.endswith("IN_PROGRESS"):
+                    self._is_idle = False
                     self.bubble_changed.emit("Thinking...")
                 elif status.endswith("IDLE"):
+                    self._is_idle = True
                     self.bubble_changed.emit("Teaching Mode" if self.teaching_mode else "Listening")
+                if sc.get("turnComplete"):
+                    self._is_idle = True
                 for part in (sc.get("modelTurn") or {}).get("parts") or []:
                     b64 = ((part.get("inlineData") or {}).get("data")) or ""
                     if b64 and self.speak_replies:
@@ -967,12 +1159,17 @@ class GliderLiveAgent(QObject):
                         else:
                             gated = True
 
-                    if gated and confirm_reason is not None:
-                        result: Dict[str, Any] = self._queue_pending_action(name, args, confirm_reason, sensitive)
-                    else:
-                        result = await asyncio.to_thread(self._execute_tool, name, args)
-                        if sensitive and isinstance(result, dict):
-                            result["sensitiveScreen"] = True
+                    self._in_flight_tool = True
+                    self._is_idle = False
+                    try:
+                        if gated and confirm_reason is not None:
+                            result: Dict[str, Any] = self._queue_pending_action(name, args, confirm_reason, sensitive)
+                        else:
+                            result = await asyncio.to_thread(self._execute_tool, name, args)
+                            if sensitive and isinstance(result, dict):
+                                result["sensitiveScreen"] = True
+                    finally:
+                        self._in_flight_tool = False
 
                     is_verified_false = isinstance(result, dict) and result.get("verified") is False
                     is_err = isinstance(result, dict) and ("error" in result or "blocked" in result or is_verified_false)
@@ -997,6 +1194,8 @@ class GliderLiveAgent(QObject):
                             self._update_history_entry(matched_pending_id, status_str, detail=detail, undoable=undoable)
                         else:
                             self._record_history(name, status_str, detail=detail, undoable=undoable)
+                        if not sensitive:
+                            self._record_context(f"{name}({detail[:40]}) -> {status_str}")
                     self._emit_stats()
                     if sensitive:
                         self._log(f"RESULT <- {name}: {'fail' if is_err else 'ok'} [redacted:sensitive_window]")

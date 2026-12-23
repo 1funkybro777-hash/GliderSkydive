@@ -22,10 +22,10 @@ Following the priority principle: **P0 (Reliability, Security, Emergency Stop) �
   - Windows skips redundant uploads when `compute_frame_diff < 0.35` (`4.5 s` heartbeat).
   - Android uses a fast 64-byte luminance signature to skip **both** JPEG compression and upload on unchanged frames (`4.5 s` heartbeat).
 - [x] **Latency & failure telemetry**: tracks `connectMs` (WS handshake), `responseMs` (response-start latency), `failed` tool count, `framesSkipped`, and `reconnects`. Displayed live in the Windows Diagnostics bar & `glider.log` (sensitive windows redacted).
-- [x] **Fast synchronous Live API & single-pass grounding**: `models/gemini-4-live` `BLOCKING` mode + `gemini-3.5-flash-lite` (`thinkingBudget: 0`).
+- [x] **Fast synchronous Live API & multi-model fallback**: `ModelManager` ([`model_manager.py`](../windows-app/model_manager.py) / [`ModelManager.kt`](../android-app/app/src/main/java/com/glider/agent/ModelManager.kt)) separates verified Live WS audio models (`gemini-4-live` → `gemini-live-1` → `gemini-3.8-live` → `gemini-3.1-flash-live-preview`) from REST vision/verify/sketch models (`gemini-helium` → `gemini-4-hydrogen` → `gemini-3.5-flash-lite` → `gemini-3.8-flash`), auto-switches on quota (`429`) / temporary errors while stopping on auth errors (`401`/`403`), preserves context across switches, auto-returns when idle, probes `GET /v1beta/models`, and exposes a full **Models & Fallback** settings card + active-model pill.
 - [x] **Network-adaptive resolution**: Windows `Auto` (`960–1920px`, manual `Native` up to `2560px`), Android lightweight `720px` with OkHttp `queueSize()` backpressure.
 - [x] **Visual action verification**:
-  - Fast single-pass `verify_screen` (`thinkingBudget: 0`) exposed as `verify_action(expectation=...)` on both Android and Windows to confirm real screen outcomes (e.g. YouTube quality actually changed to `1080p`) and honestly report success or failure.
+  - Fast single-pass `verify_screen` (`thinkingLevel: "minimal"` / `"low"`) exposed as `verify_action(expectation=...)` on both Android and Windows to confirm real screen outcomes (e.g. YouTube quality actually changed to `1080p`) and honestly report success or failure.
   - Automatic lightweight before/after `screenChanged` checks on clicks, typing (`type_text`), and drawing (`draw_mouse` / `draw_touch` / `draw_text`), plus deterministic disk existence checks on Windows `file_action`.
 
 ## Already Shipped from P2

@@ -15,12 +15,13 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -51,6 +52,7 @@ from key_store import (
     save_settings,
 )
 from live_agent import LOG_PATH, GliderLiveAgent, write_log
+from model_manager import MODEL_MANAGER
 from overlay import GliderDesktopOverlay
 
 
@@ -261,28 +263,38 @@ def _rounded_logo_pixmap(path: Path, size: int = 58) -> QPixmap:
 
 
 class GliderMainWindow(QMainWindow):
+    _model_refresh_requested = Signal()
+    _model_check_done = Signal(bool, str)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Glider Desktop")
         self.setMinimumSize(460, 680)
-        self.resize(480, 760)
+        self.resize(490, 780)
 
         icon_path = _resource_path("assets/glider.ico")
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self._settings = load_settings()
+        MODEL_MANAGER.load_from_settings(self._settings)
         self._agent: Optional[GliderLiveAgent] = None
         self._last_actions: Optional[DesktopActions] = None
         self._history_entries: list[dict] = []
         self._pending_entry_id: Optional[int] = None
+        self._building_model_ui = False
         self._overlay = GliderDesktopOverlay(on_stop=self._stop_session)
         self._quitting = False
         self._tray: Optional[QSystemTrayIcon] = None
 
+        self._model_refresh_requested.connect(self._refresh_model_ui)
+        self._model_check_done.connect(self._on_model_check_done)
+        MODEL_MANAGER.add_listener(self._on_model_manager_changed)
+
         self._build_ui()
         self._setup_tray()
         self._refresh_key_status()
+        self._refresh_model_ui()
         self._set_running_ui(False)
 
     def _build_ui(self) -> None:
@@ -304,7 +316,7 @@ class GliderMainWindow(QMainWindow):
         hero.setObjectName("heroCard")
         hero_l = QVBoxLayout(hero)
         hero_l.setContentsMargins(18, 18, 18, 18)
-        hero_l.setSpacing(14)
+        hero_l.setSpacing(12)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
@@ -331,6 +343,13 @@ class GliderMainWindow(QMainWindow):
         top_row.addWidget(self._status_pill, 0, Qt.AlignmentFlag.AlignTop)
 
         hero_l.addLayout(top_row)
+
+        self._hero_model_pill = QLabel("Active Model: Gemini 4 Live")
+        self._hero_model_pill.setStyleSheet(
+            "color: #DCEBFF; background: rgba(255,255,255,0.12); border-radius: 9px; "
+            "padding: 5px 10px; font-size: 11px; font-weight: 600;"
+        )
+        hero_l.addWidget(self._hero_model_pill)
 
         self._toggle_btn = QPushButton("Start Glider")
         self._toggle_btn.setObjectName("primaryStart")
@@ -490,6 +509,147 @@ class GliderMainWindow(QMainWindow):
         pref_l.addWidget(privacy)
 
         layout.addWidget(pref_card)
+
+        # ── Model Settings & Automatic Fallback card ─────────────────────────
+        model_card = QFrame()
+        model_card.setObjectName("card")
+        model_l = QVBoxLayout(model_card)
+        model_l.setContentsMargins(16, 14, 16, 14)
+        model_l.setSpacing(8)
+
+        m_header = QHBoxLayout()
+        m_title = QLabel("Model Settings & Fallback")
+        m_title.setObjectName("sectionTitle")
+        self._model_check_btn = QPushButton("Check Models")
+        self._model_check_btn.setObjectName("ghostBtn")
+        self._model_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._model_check_btn.clicked.connect(self._check_models_availability)
+        m_header.addWidget(m_title)
+        m_header.addStretch(1)
+        m_header.addWidget(self._model_check_btn)
+        model_l.addLayout(m_header)
+
+        self._active_live_lbl = QLabel("Active Model: Gemini 4 Live")
+        self._active_live_lbl.setStyleSheet(
+            "color: #0B2A5B; background: #EFF6FF; border: 1px solid #BFDBFE; "
+            "border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 700;"
+        )
+        self._active_live_lbl.setWordWrap(True)
+        model_l.addWidget(self._active_live_lbl)
+
+        self._active_rest_lbl = QLabel("Vision / Sketch Model: Gemini Helium")
+        self._active_rest_lbl.setObjectName("muted")
+        self._active_rest_lbl.setWordWrap(True)
+        model_l.addWidget(self._active_rest_lbl)
+
+        self._chk_auto_fallback = QCheckBox("Automatic fallback on quota / 429 / outage")
+        self._chk_auto_fallback.setChecked(bool(MODEL_MANAGER.config.auto_fallback))
+        self._chk_auto_fallback.toggled.connect(self._on_auto_fallback_toggled)
+        model_l.addWidget(self._chk_auto_fallback)
+
+        self._chk_auto_return = QCheckBox("Auto-return to primary model when idle & available")
+        self._chk_auto_return.setChecked(bool(MODEL_MANAGER.config.auto_return_primary))
+        self._chk_auto_return.toggled.connect(self._on_auto_return_toggled)
+        model_l.addWidget(self._chk_auto_return)
+
+        live_sec_lbl = QLabel("Live Voice & Screen Models (BidiGenerateContent WS · Audio · Video · Tools)")
+        live_sec_lbl.setObjectName("fieldLabel")
+        live_sec_lbl.setWordWrap(True)
+        model_l.addWidget(live_sec_lbl)
+
+        self._live_primary_combo = QComboBox()
+        self._live_primary_combo.currentIndexChanged.connect(self._on_live_primary_changed)
+        model_l.addWidget(self._live_primary_combo)
+
+        live_fb_row = QHBoxLayout()
+        live_fb_row.setSpacing(6)
+        self._live_fb_list = QListWidget()
+        self._live_fb_list.setFixedHeight(78)
+        self._live_fb_list.setStyleSheet(
+            "QListWidget { background: #F8FAFE; border: 1px solid #DCE5F4; border-radius: 8px; font-size: 11px; color: #0B1F3A; }"
+        )
+        live_fb_btns = QVBoxLayout()
+        live_fb_btns.setSpacing(4)
+        live_up = QPushButton("↑")
+        live_up.setObjectName("ghostBtn")
+        live_up.setFixedWidth(34)
+        live_up.clicked.connect(lambda: self._move_fallback("live", -1))
+        live_dn = QPushButton("↓")
+        live_dn.setObjectName("ghostBtn")
+        live_dn.setFixedWidth(34)
+        live_dn.clicked.connect(lambda: self._move_fallback("live", 1))
+        live_fb_btns.addWidget(live_up)
+        live_fb_btns.addWidget(live_dn)
+        live_fb_row.addWidget(self._live_fb_list, 1)
+        live_fb_row.addLayout(live_fb_btns)
+        model_l.addLayout(live_fb_row)
+
+        rest_sec_lbl = QLabel("Vision, Verify & Sketch Models (REST generateContent — Helium / Hydrogen)")
+        rest_sec_lbl.setObjectName("fieldLabel")
+        rest_sec_lbl.setWordWrap(True)
+        model_l.addWidget(rest_sec_lbl)
+
+        rest_note = QLabel("Note: Google AI Studio lists Helium & Hydrogen as REST-only (no Live WebSocket audio).")
+        rest_note.setObjectName("muted")
+        rest_note.setWordWrap(True)
+        model_l.addWidget(rest_note)
+
+        self._rest_primary_combo = QComboBox()
+        self._rest_primary_combo.currentIndexChanged.connect(self._on_rest_primary_changed)
+        model_l.addWidget(self._rest_primary_combo)
+
+        rest_fb_row = QHBoxLayout()
+        rest_fb_row.setSpacing(6)
+        self._rest_fb_list = QListWidget()
+        self._rest_fb_list.setFixedHeight(78)
+        self._rest_fb_list.setStyleSheet(
+            "QListWidget { background: #F8FAFE; border: 1px solid #DCE5F4; border-radius: 8px; font-size: 11px; color: #0B1F3A; }"
+        )
+        rest_fb_btns = QVBoxLayout()
+        rest_fb_btns.setSpacing(4)
+        rest_up = QPushButton("↑")
+        rest_up.setObjectName("ghostBtn")
+        rest_up.setFixedWidth(34)
+        rest_up.clicked.connect(lambda: self._move_fallback("rest", -1))
+        rest_dn = QPushButton("↓")
+        rest_dn.setObjectName("ghostBtn")
+        rest_dn.setFixedWidth(34)
+        rest_dn.clicked.connect(lambda: self._move_fallback("rest", 1))
+        rest_fb_btns.addWidget(rest_up)
+        rest_fb_btns.addWidget(rest_dn)
+        rest_fb_row.addWidget(self._rest_fb_list, 1)
+        rest_fb_row.addLayout(rest_fb_btns)
+        model_l.addLayout(rest_fb_row)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self._custom_model_input = QLineEdit()
+        self._custom_model_input.setPlaceholderText("Add custom Gemini model ID...")
+        self._custom_model_track = QComboBox()
+        self._custom_model_track.addItem("REST", "rest")
+        self._custom_model_track.addItem("Live WS", "live")
+        add_model_btn = QPushButton("Add")
+        add_model_btn.setObjectName("ghostBtn")
+        add_model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_model_btn.clicked.connect(self._add_custom_model)
+        add_row.addWidget(self._custom_model_input, 1)
+        add_row.addWidget(self._custom_model_track)
+        add_row.addWidget(add_model_btn)
+        model_l.addLayout(add_row)
+
+        sw_lbl = QLabel("Model switching history")
+        sw_lbl.setObjectName("fieldLabel")
+        model_l.addWidget(sw_lbl)
+
+        self._switch_history_list = QListWidget()
+        self._switch_history_list.setFixedHeight(76)
+        self._switch_history_list.setStyleSheet(
+            "QListWidget { background: #F8FAFE; border: 1px solid #DCE5F4; border-radius: 8px; font-size: 11px; color: #0B1F3A; }"
+        )
+        self._switch_history_list.addItem("No model switches yet.")
+        model_l.addWidget(self._switch_history_list)
+
+        layout.addWidget(model_card)
 
         # ── Encrypted Gemini API Key card ────────────────────────────────────
         key_card = QFrame()
@@ -734,7 +894,167 @@ class GliderMainWindow(QMainWindow):
         self._settings["thinking_mode"] = self._chk_think.isChecked()
         self._settings["stream_mode"] = self._current_stream_mode()
         self._settings["speed_mode"] = self._current_speed()
+        MODEL_MANAGER.export_to_settings(self._settings)
         save_settings(self._settings)
+
+    def _on_model_manager_changed(self) -> None:
+        self._model_refresh_requested.emit()
+
+    def _refresh_model_ui(self) -> None:
+        self._building_model_ui = True
+        try:
+            live_active = MODEL_MANAGER.display_name(MODEL_MANAGER.active_live_model)
+            live_reason = MODEL_MANAGER.last_live_reason or "Ready"
+            rest_active = MODEL_MANAGER.display_name(MODEL_MANAGER.active_rest_model)
+            rest_reason = MODEL_MANAGER.last_rest_reason or "Ready"
+
+            self._hero_model_pill.setText(f"Active Model: {live_active}  ·  Vision: {rest_active}")
+            self._active_live_lbl.setText(f"Active Model: {live_active}\nReason: {live_reason}")
+            self._active_rest_lbl.setText(f"Vision / Sketch: {rest_active} ({rest_reason})")
+
+            self._chk_auto_fallback.setChecked(bool(MODEL_MANAGER.config.auto_fallback))
+            self._chk_auto_return.setChecked(bool(MODEL_MANAGER.config.auto_return_primary))
+
+            self._live_primary_combo.clear()
+            for spec in MODEL_MANAGER.all_models("live"):
+                st = MODEL_MANAGER.status_label(spec.id)
+                self._live_primary_combo.addItem(f"{spec.display_name} ({spec.badge} · {st})", spec.id)
+            idx_l = self._live_primary_combo.findData(MODEL_MANAGER.config.live_primary)
+            if idx_l >= 0:
+                self._live_primary_combo.setCurrentIndex(idx_l)
+
+            self._live_fb_list.clear()
+            for idx, mid in enumerate(MODEL_MANAGER.config.live_fallbacks, start=1):
+                item = QListWidgetItem(f"Fallback {idx}: {MODEL_MANAGER.display_name(mid)} [{MODEL_MANAGER.status_label(mid)}]")
+                item.setData(Qt.ItemDataRole.UserRole, mid)
+                self._live_fb_list.addItem(item)
+
+            self._rest_primary_combo.clear()
+            for spec in MODEL_MANAGER.all_models("rest"):
+                st = MODEL_MANAGER.status_label(spec.id)
+                self._rest_primary_combo.addItem(f"{spec.display_name} ({spec.badge} · {st})", spec.id)
+            idx_r = self._rest_primary_combo.findData(MODEL_MANAGER.config.rest_primary)
+            if idx_r >= 0:
+                self._rest_primary_combo.setCurrentIndex(idx_r)
+
+            self._rest_fb_list.clear()
+            for idx, mid in enumerate(MODEL_MANAGER.config.rest_fallbacks, start=1):
+                item = QListWidgetItem(f"Fallback {idx}: {MODEL_MANAGER.display_name(mid)} [{MODEL_MANAGER.status_label(mid)}]")
+                item.setData(Qt.ItemDataRole.UserRole, mid)
+                self._rest_fb_list.addItem(item)
+
+            sw_hist = MODEL_MANAGER.get_switch_history()
+            self._switch_history_list.clear()
+            if not sw_hist:
+                self._switch_history_list.addItem("No model switches yet.")
+            else:
+                for ev in reversed(sw_hist[-15:]):
+                    self._switch_history_list.addItem(
+                        f"[{ev['t']}] {ev['track'].upper()}: {ev['from']} -> {ev['to']} — {ev['reason']}"
+                    )
+        finally:
+            self._building_model_ui = False
+
+    def _on_auto_fallback_toggled(self, checked: bool) -> None:
+        if self._building_model_ui:
+            return
+        MODEL_MANAGER.set_auto_fallback(checked)
+        self._persist_settings()
+
+    def _on_auto_return_toggled(self, checked: bool) -> None:
+        if self._building_model_ui:
+            return
+        MODEL_MANAGER.set_auto_return_primary(checked)
+        self._persist_settings()
+
+    def _on_live_primary_changed(self, idx: int) -> None:
+        if self._building_model_ui or idx < 0:
+            return
+        mid = str(self._live_primary_combo.itemData(idx) or "")
+        if not mid or mid == MODEL_MANAGER.config.live_primary:
+            return
+        if self._agent and self._agent.is_running:
+            ok, msg = self._agent.request_model_switch(mid, "Manual selection")
+        else:
+            ok, msg = MODEL_MANAGER.set_primary("live", mid, "Manual selection")
+        if not ok:
+            self._show_error(msg)
+            self._refresh_model_ui()
+            return
+        self._persist_settings()
+
+    def _on_rest_primary_changed(self, idx: int) -> None:
+        if self._building_model_ui or idx < 0:
+            return
+        mid = str(self._rest_primary_combo.itemData(idx) or "")
+        if not mid or mid == MODEL_MANAGER.config.rest_primary:
+            return
+        ok, msg = MODEL_MANAGER.set_primary("rest", mid, "Manual selection")
+        if not ok:
+            self._show_error(msg)
+            self._refresh_model_ui()
+            return
+        self._persist_settings()
+
+    def _move_fallback(self, track: str, delta: int) -> None:
+        widget = self._live_fb_list if track == "live" else self._rest_fb_list
+        cur = widget.currentItem()
+        if cur is None:
+            return
+        mid = str(cur.data(Qt.ItemDataRole.UserRole) or "")
+        if not mid:
+            return
+        MODEL_MANAGER.move_fallback(track, mid, delta)
+        self._persist_settings()
+
+    def _add_custom_model(self) -> None:
+        raw = self._custom_model_input.text().strip()
+        track = str(self._custom_model_track.currentData() or "rest")
+        ok, msg = MODEL_MANAGER.add_custom_model(raw, track)
+        if not ok:
+            self._show_error(msg)
+            return
+        self._custom_model_input.clear()
+        self._clear_error()
+        self._persist_settings()
+        QMessageBox.information(self, "Glider Models", f"Added custom {track.upper()} model: {msg}")
+
+    def _check_models_availability(self) -> None:
+        api_key = resolve_api_key()
+        if not api_key:
+            self._show_error("Add your Gemini API key before checking model availability.")
+            return
+        self._model_check_btn.setEnabled(False)
+        self._model_check_btn.setText("Checking...")
+
+        import threading
+
+        def _probe() -> None:
+            ok, msg, _ = MODEL_MANAGER.check_availability(api_key)
+            self._model_check_done.emit(ok, msg)
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _on_model_check_done(self, ok: bool, message: str) -> None:
+        self._model_check_btn.setEnabled(True)
+        self._model_check_btn.setText("Check Models")
+        if not ok:
+            self._show_error(message)
+        else:
+            self._clear_error()
+            QMessageBox.information(self, "Glider Models", message)
+        self._refresh_model_ui()
+
+    def _on_model_switched(self, model_name: str, reason: str) -> None:
+        self._append_log(write_log(f"MODEL SWITCH -> {model_name} ({reason})"))
+        self._refresh_model_ui()
+        if self._tray is not None:
+            self._tray.showMessage(
+                "Glider Model Switched",
+                f"Active Model: {model_name}\nReason: {reason}",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
 
     def _save_custom_instructions(self) -> None:
         self._settings["custom_instructions"] = self._ci_edit.toPlainText().strip()
@@ -875,6 +1195,7 @@ class GliderMainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._quitting = True
+        MODEL_MANAGER.remove_listener(self._on_model_manager_changed)
         if self._agent and self._agent.is_running:
             self._agent.stop()
         self._overlay.hide()
@@ -917,6 +1238,7 @@ class GliderMainWindow(QMainWindow):
         agent.log_event.connect(self._append_log)
         agent.stats_changed.connect(self._update_stats)
         agent.history_changed.connect(self._update_history_ui)
+        agent.model_switched.connect(self._on_model_switched)
 
         self._log_box.clear()
         self._sync_mic_ui(False)
@@ -1106,6 +1428,7 @@ class GliderMainWindow(QMainWindow):
         self._sync_mic_ui(False)
         self._agent = None
         self._refresh_history_ui()
+        self._refresh_model_ui()
         if not self._quitting:
             self._restore_window()
 
@@ -1130,6 +1453,7 @@ class GliderMainWindow(QMainWindow):
             event.ignore()
             self.hide()
             return
+        MODEL_MANAGER.remove_listener(self._on_model_manager_changed)
         if self._agent and self._agent.is_running:
             self._agent.stop()
         self._overlay.hide()

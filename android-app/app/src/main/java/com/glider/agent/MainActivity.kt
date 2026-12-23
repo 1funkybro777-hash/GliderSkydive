@@ -25,6 +25,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
@@ -32,7 +33,7 @@ import androidx.core.content.ContextCompat
  * Polished Glider launcher matching the cobalt-blue & deep-navy wings logo.
  * Features a deep-navy hero header, live status pills, gradient Start/Stop button,
  * segmented speed selector, persistent custom instructions, encrypted API key storage,
- * and mid-session typed command box.
+ * multi-model settings with automatic fallback, and mid-session typed command box.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -52,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private val crimson = Color.parseColor("#DC2626")
 
     private lateinit var heroStatusDot: TextView
+    private lateinit var heroModelPill: TextView
     private lateinit var startButton: TextView
     private lateinit var accessibilityPill: TextView
     private lateinit var micPill: TextView
@@ -62,6 +64,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var apiKeyClearButton: TextView
     private lateinit var quickTextCard: LinearLayout
     private lateinit var quickTextInput: EditText
+    private lateinit var modelLiveActiveText: TextView
+    private lateinit var modelLiveReasonText: TextView
+    private lateinit var modelRestActiveText: TextView
+    private lateinit var modelRestReasonText: TextView
+    private lateinit var modelAutoFallbackSwitch: Switch
+    private lateinit var modelAutoReturnSwitch: Switch
+    private lateinit var modelLivePrimaryBtn: TextView
+    private lateinit var modelRestPrimaryBtn: TextView
+    private lateinit var modelLiveFallbacksContainer: LinearLayout
+    private lateinit var modelRestFallbacksContainer: LinearLayout
+    private lateinit var modelSwitchHistoryContainer: LinearLayout
+    private lateinit var modelCheckButton: TextView
+    private lateinit var footerText: TextView
     private lateinit var historySummaryText: TextView
     private lateinit var historyPendingCard: LinearLayout
     private lateinit var historyPendingText: TextView
@@ -71,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private val speedButtons = mutableMapOf<String, TextView>()
     private var apiKeyVisible = false
     private var pendingStartFlow = false
+    private var updatingModelToggles = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -110,6 +126,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ModelManager.ensureLoaded(this)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(bgLight)
@@ -199,8 +216,26 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#BFD7FF"))
-            setPadding(dp(8), 0, dp(8), dp(20))
+            setPadding(dp(8), 0, dp(8), dp(12))
         })
+
+        heroModelPill = TextView(this).apply {
+            text = "Active Model: ${ModelManager.displayName(ModelManager.activeLiveModel)} ▾"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#DBEAFE"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(Color.parseColor("#243B82F6"))
+                setStroke(dp(1), Color.parseColor("#5593C5FD"))
+            }
+            setOnClickListener { showPrimaryPickerDialog(ModelManager.Track.LIVE) }
+        }
+        hero.addView(heroModelPill, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) })
 
         // Primary Gradient Action Button inside hero
         startButton = TextView(this).apply {
@@ -432,6 +467,170 @@ class MainActivity : AppCompatActivity() {
             }
         }, spacedParams(dp(14)))
         body.addView(settingsCard, spacedParams(dp(14)))
+
+        // ─── Model Settings & Fallback Card ───
+        val modelCard = makeCard()
+        val modelHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        modelHeader.addView(TextView(this).apply {
+            text = "Models & Fallback"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        modelCheckButton = TextView(this).apply {
+            text = "Check Models"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cobalt)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#E6F0FF"))
+            }
+            setOnClickListener { checkModelsAvailability() }
+        }
+        modelHeader.addView(modelCheckButton)
+        modelCard.addView(modelHeader)
+
+        // Active model summary box
+        val activeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox("#F4F7FC", borderLight, 14)
+        }
+        modelLiveActiveText = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }
+        modelLiveReasonText = TextView(this).apply {
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        modelRestActiveText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }
+        modelRestReasonText = TextView(this).apply {
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, 0)
+        }
+        activeBox.addView(modelLiveActiveText)
+        activeBox.addView(modelLiveReasonText)
+        activeBox.addView(modelRestActiveText)
+        activeBox.addView(modelRestReasonText)
+        modelCard.addView(activeBox, spacedParams(dp(10)))
+
+        modelAutoFallbackSwitch = Switch(this).apply {
+            isChecked = ModelManager.autoFallback
+            setOnCheckedChangeListener { _, checked ->
+                if (!updatingModelToggles) {
+                    ModelManager.updateToggles(this@MainActivity, checked, modelAutoReturnSwitch.isChecked)
+                }
+            }
+        }
+        modelCard.addView(makeBoundSwitchRow(
+            "Automatic fallback",
+            "Switch on quota (429) or temporary errors. Stops on invalid API key.",
+            modelAutoFallbackSwitch,
+        ))
+        modelCard.addView(divider())
+        modelAutoReturnSwitch = Switch(this).apply {
+            isChecked = ModelManager.autoReturnPrimary
+            setOnCheckedChangeListener { _, checked ->
+                if (!updatingModelToggles) {
+                    ModelManager.updateToggles(this@MainActivity, modelAutoFallbackSwitch.isChecked, checked)
+                }
+            }
+        }
+        modelCard.addView(makeBoundSwitchRow(
+            "Auto-return to primary",
+            "Switch back cleanly when idle and cooldown expires.",
+            modelAutoReturnSwitch,
+        ))
+        modelCard.addView(divider())
+
+        // Live WebSocket track
+        modelCard.addView(TextView(this).apply {
+            text = "Live Voice & Screen (Bidi WebSocket)"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(0, dp(12), 0, dp(2))
+        })
+        modelCard.addView(TextView(this).apply {
+            text = "Only native Live API models support real-time audio streaming."
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, 0, 0, dp(6))
+        })
+        modelLivePrimaryBtn = makePickerButton { showPrimaryPickerDialog(ModelManager.Track.LIVE) }
+        modelCard.addView(modelLivePrimaryBtn)
+        modelLiveFallbacksContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        modelCard.addView(modelLiveFallbacksContainer)
+
+        modelCard.addView(divider())
+
+        // REST Vision/Sketch track (Helium & Hydrogen live here!)
+        modelCard.addView(TextView(this).apply {
+            text = "Vision, Verify & Sketch (REST generateContent)"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            setPadding(0, dp(12), 0, dp(2))
+        })
+        modelCard.addView(TextView(this).apply {
+            text = "Gemini Helium & 4 Hydrogen run here — they do not support Live WS audio."
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, 0, 0, dp(6))
+        })
+        modelRestPrimaryBtn = makePickerButton { showPrimaryPickerDialog(ModelManager.Track.REST) }
+        modelCard.addView(modelRestPrimaryBtn)
+        modelRestFallbacksContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        modelCard.addView(modelRestFallbacksContainer)
+
+        modelCard.addView(TextView(this).apply {
+            text = "+ Add custom model ID"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cobalt)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#E6F0FF"))
+            }
+            setOnClickListener { showAddCustomModelDialog() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(4) })
+
+        modelCard.addView(TextView(this).apply {
+            text = "Model switching history"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(muted)
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        modelSwitchHistoryContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        modelCard.addView(modelSwitchHistoryContainer)
+        body.addView(modelCard, spacedParams(dp(14)))
 
         // ─── Lightweight Task History & Recovery Card ───
         val historyCard = makeCard()
@@ -674,13 +873,14 @@ class MainActivity : AppCompatActivity() {
         body.addView(apiCard, spacedParams(dp(14)))
 
         // Subtle footer branding
-        body.addView(TextView(this).apply {
-            text = "Gemini 4 Live · Plugins: SmoothDraw · VectorText · System"
+        footerText = TextView(this).apply {
+            text = "${ModelManager.displayName(ModelManager.activeLiveModel)} · ${ModelManager.displayName(ModelManager.activeRestModel)} · SmoothDraw · VectorText · System"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#8A9AB0"))
             setPadding(0, dp(18), 0, dp(4))
-        })
+        }
+        body.addView(footerText)
 
         root.addView(body)
         scroll.addView(root)
@@ -688,12 +888,15 @@ class MainActivity : AppCompatActivity() {
 
         updateStatusIndicators()
         updateApiKeyUI()
+        updateModelUI()
         updateTaskHistoryUI()
         GliderAgentService.onHistoryChanged = { updateTaskHistoryUI() }
+        ModelManager.onChanged = { updateModelUI() }
     }
 
     override fun onDestroy() {
         GliderAgentService.onHistoryChanged = null
+        ModelManager.onChanged = null
         super.onDestroy()
     }
 
@@ -702,8 +905,313 @@ class MainActivity : AppCompatActivity() {
         updateStatusIndicators()
         updateApiKeyUI()
         updateSpeedSelector()
+        updateModelUI()
         updateTaskHistoryUI()
         quickTextCard.visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
+    }
+
+    private fun makeBoundSwitchRow(titleText: String, descText: String, sw: Switch): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(TextView(this).apply {
+            text = titleText
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        })
+        col.addView(TextView(this).apply {
+            text = descText
+            textSize = 11f
+            setTextColor(muted)
+        })
+        row.addView(col)
+        row.addView(sw)
+        return row
+    }
+
+    private fun makePickerButton(onClick: () -> Unit): TextView = TextView(this).apply {
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(ink)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = roundedBox("#F4F7FC", borderLight, 12)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        setOnClickListener { onClick() }
+    }
+
+    private fun updateModelUI() {
+        val liveActive = ModelManager.displayName(ModelManager.activeLiveModel)
+        val restActive = ModelManager.displayName(ModelManager.activeRestModel)
+        heroModelPill.text = "Active Model: $liveActive ▾"
+        modelLiveActiveText.text = "Active Model: $liveActive"
+        modelLiveReasonText.text = "Reason: ${ModelManager.lastLiveReason}"
+        modelRestActiveText.text = "Vision / Sketch: $restActive"
+        modelRestReasonText.text = "Reason: ${ModelManager.lastRestReason}"
+        footerText.text = "$liveActive · $restActive · SmoothDraw · VectorText · System"
+
+        updatingModelToggles = true
+        modelAutoFallbackSwitch.isChecked = ModelManager.autoFallback
+        modelAutoReturnSwitch.isChecked = ModelManager.autoReturnPrimary
+        updatingModelToggles = false
+
+        val livePrimarySpec = ModelManager.getSpec(ModelManager.livePrimary)
+        val restPrimarySpec = ModelManager.getSpec(ModelManager.restPrimary)
+        modelLivePrimaryBtn.text = "Primary: ${ModelManager.displayName(ModelManager.livePrimary)}  [${livePrimarySpec?.badge ?: "Live WS"}]  ▾"
+        modelRestPrimaryBtn.text = "Primary: ${ModelManager.displayName(ModelManager.restPrimary)}  [${restPrimarySpec?.badge ?: "REST"}]  ▾"
+
+        renderFallbackRows(modelLiveFallbacksContainer, ModelManager.Track.LIVE)
+        renderFallbackRows(modelRestFallbacksContainer, ModelManager.Track.REST)
+
+        modelSwitchHistoryContainer.removeAllViews()
+        val events = ModelManager.getSwitchHistory()
+        if (events.isEmpty()) {
+            modelSwitchHistoryContainer.addView(TextView(this).apply {
+                text = "No model switches yet."
+                textSize = 11f
+                setTextColor(muted)
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        } else {
+            events.takeLast(10).asReversed().forEach { ev ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                row.addView(TextView(this).apply {
+                    text = ev.time
+                    textSize = 10f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(muted)
+                    setPadding(0, 0, dp(6), 0)
+                })
+                row.addView(TextView(this).apply {
+                    text = if (ev.track == ModelManager.Track.LIVE) "LIVE" else "REST"
+                    textSize = 9f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(cobalt)
+                    setPadding(dp(5), dp(2), dp(5), dp(2))
+                    background = roundedBox("#E6F0FF", cobalt, 6)
+                })
+                row.addView(TextView(this).apply {
+                    text = "${ev.fromModel} → ${ev.toModel} · ${ev.reason}"
+                    textSize = 11f
+                    setTextColor(ink)
+                    maxLines = 2
+                    setPadding(dp(7), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                modelSwitchHistoryContainer.addView(row)
+            }
+        }
+    }
+
+    private fun renderFallbackRows(container: LinearLayout, track: ModelManager.Track) {
+        container.removeAllViews()
+        val fallbacks = ModelManager.getFallbacks(track)
+        if (fallbacks.isEmpty()) {
+            container.addView(TextView(this).apply {
+                text = "No fallback models configured."
+                textSize = 11f
+                setTextColor(muted)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            })
+            return
+        }
+        fallbacks.forEachIndexed { idx, mid ->
+            val status = ModelManager.statusLabel(mid)
+            val statusColor = when {
+                status.startsWith("Cooldown") -> amber
+                status == "Not listed" -> crimson
+                status == "Available" -> Color.parseColor("#047857")
+                else -> muted
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(5), dp(4), dp(5))
+                background = roundedBox("#F8FAFD", borderLight, 10)
+            }
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            infoCol.addView(TextView(this).apply {
+                text = "Fallback ${idx + 1}: ${ModelManager.displayName(mid)}"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(ink)
+            })
+            infoCol.addView(TextView(this).apply {
+                text = "$mid · $status"
+                textSize = 10f
+                setTextColor(statusColor)
+            })
+            row.addView(infoCol)
+            row.addView(makeSmallIconButton("↑") {
+                ModelManager.moveFallback(this, track, mid, -1)
+            })
+            row.addView(makeSmallIconButton("↓") {
+                ModelManager.moveFallback(this, track, mid, 1)
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(4) })
+            container.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) })
+        }
+    }
+
+    private fun makeSmallIconButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(cobalt)
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(Color.parseColor("#E6F0FF"))
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun showPrimaryPickerDialog(track: ModelManager.Track) {
+        val models = ModelManager.allModels(track)
+        val currentId = if (track == ModelManager.Track.LIVE) ModelManager.livePrimary else ModelManager.restPrimary
+        val labels = models.map { spec ->
+            "${spec.displayName} (${spec.id})\n${spec.badge} · ${ModelManager.statusLabel(spec.id)}"
+        }.toTypedArray()
+        val checkedIdx = models.indexOfFirst { it.id == currentId }.coerceAtLeast(0)
+        val title = if (track == ModelManager.Track.LIVE) "Select Live Voice Model" else "Select Vision / Sketch Model"
+
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val chosen = models[which]
+                if (track == ModelManager.Track.LIVE && GliderAgentService.isRunning) {
+                    startService(Intent(this, GliderAgentService::class.java).apply {
+                        action = GliderAgentService.ACTION_SWITCH_MODEL
+                        putExtra(GliderAgentService.EXTRA_MODEL_ID, chosen.id)
+                    })
+                    Toast.makeText(this, "Switching Live model to ${chosen.displayName}...", Toast.LENGTH_SHORT).show()
+                } else {
+                    val (ok, msg) = ModelManager.setPrimary(this, track, chosen.id, "Manual selection")
+                    if (!ok) {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Active ${if (track == ModelManager.Track.LIVE) "Live" else "REST"} model: ${chosen.displayName}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                updateModelUI()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAddCustomModelDialog() {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+        }
+        val idInput = EditText(this).apply {
+            hint = "e.g. gemini-4-pro"
+            isSingleLine = true
+            setTextColor(ink)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedBox("#F4F7FC", borderLight, 10)
+        }
+        wrap.addView(idInput)
+        var chosenTrack = ModelManager.Track.REST
+        val trackRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        val restBtn = TextView(this)
+        val liveBtn = TextView(this)
+        fun styleTrackBtns() {
+            val restSel = chosenTrack == ModelManager.Track.REST
+            restBtn.text = "REST (Vision/Sketch)"
+            restBtn.textSize = 11f
+            restBtn.typeface = Typeface.DEFAULT_BOLD
+            restBtn.gravity = Gravity.CENTER
+            restBtn.setPadding(dp(10), dp(8), dp(10), dp(8))
+            restBtn.setTextColor(if (restSel) Color.WHITE else muted)
+            restBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(9).toFloat()
+                setColor(if (restSel) cobalt else Color.parseColor("#EEF3FA"))
+            }
+            liveBtn.text = "Live WS (Audio)"
+            liveBtn.textSize = 11f
+            liveBtn.typeface = Typeface.DEFAULT_BOLD
+            liveBtn.gravity = Gravity.CENTER
+            liveBtn.setPadding(dp(10), dp(8), dp(10), dp(8))
+            liveBtn.setTextColor(if (!restSel) Color.WHITE else muted)
+            liveBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(9).toFloat()
+                setColor(if (!restSel) cobalt else Color.parseColor("#EEF3FA"))
+            }
+        }
+        restBtn.setOnClickListener {
+            chosenTrack = ModelManager.Track.REST
+            styleTrackBtns()
+        }
+        liveBtn.setOnClickListener {
+            chosenTrack = ModelManager.Track.LIVE
+            styleTrackBtns()
+        }
+        styleTrackBtns()
+        trackRow.addView(restBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        trackRow.addView(liveBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        wrap.addView(trackRow)
+
+        AlertDialog.Builder(this)
+            .setTitle("Add Custom Gemini Model")
+            .setMessage("Add a model ID to the fallback list. REST-only models cannot run Live WS audio.")
+            .setView(wrap)
+            .setPositiveButton("Add") { _, _ ->
+                val raw = idInput.text.toString().trim()
+                val (ok, msg) = ModelManager.addCustomModel(this, raw, chosenTrack)
+                Toast.makeText(
+                    this,
+                    if (ok) "Added ${if (chosenTrack == ModelManager.Track.LIVE) "LIVE" else "REST"} model: $msg" else msg,
+                    Toast.LENGTH_LONG
+                ).show()
+                updateModelUI()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun checkModelsAvailability() {
+        val key = ApiKeyStore.resolve(this)
+        if (key.isBlank()) {
+            Toast.makeText(this, "Enter your Gemini API key first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        modelCheckButton.isEnabled = false
+        modelCheckButton.text = "Checking..."
+        ModelManager.checkAvailability(key) { ok, msg ->
+            modelCheckButton.isEnabled = true
+            modelCheckButton.text = "Check Models"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            if (ok) updateModelUI()
+        }
     }
 
     private fun updateTaskHistoryUI() {

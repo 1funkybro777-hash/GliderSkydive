@@ -1,17 +1,18 @@
 # Glider — Background Gemini Agent for Android
 
-Glider is a **background-only** Android voice & screen-control agent powered by **Gemini 4 Live** (`gemini-4-live`).
+Glider is a **background-only** Android voice & screen-control agent powered by **Gemini Live** (`gemini-4-live` → `gemini-live-1` → `gemini-3.8-live` → `gemini-3.1-flash-live-preview`) plus REST vision/sketch models (**Gemini Helium** → **Gemini 4 Hydrogen** → `gemini-3.5-flash-lite` → `gemini-3.8-flash`).
 
 When you tap **GO**, Glider minimizes itself (`moveTaskToBack(true)`), keeps a tiny red live timer pill (`● 00:00`) at the top of your screen, watches your real Android screen via `MediaProjection`, listens to your voice via `AudioRecord`, and controls **any real Android app** (Camera, Instagram, Chrome, Photos, Settings, etc.) using a floating non-blocking cursor + Android `AccessibilityService`.
 
 ## How it works
 
-1. **`MainActivity.kt`**: Polished launcher with toggles (including **Confirm destructive actions**, ON by default), permission status pills, a live **Task History** card (`done`/`failed`/`pending`/`cancelled` with timestamps, inline **Approve/Cancel**, and **Undo Last**), an encrypted in-app **Gemini API key** field, and **Start Glider** button.
+1. **`MainActivity.kt`**: Polished launcher with toggles (including **Confirm destructive actions**, ON by default), active-model pill, **Models & Fallback** card (manual selection, fallback reordering, custom model IDs, `Check Models`, switch history), permission status pills, a live **Task History** card (`done`/`failed`/`pending`/`cancelled` with timestamps, inline **Approve/Cancel**, and **Undo Last**), an encrypted in-app **Gemini API key** field, and **Start Glider** button.
 2. **`ApiKeyStore.kt`**: Stores an optional user-provided Gemini API key encrypted with the Android Keystore (AES-GCM), falling back to the build-time `GEMINI_API_KEY`.
-3. **`GliderAgentService.kt`**: Foreground service (`microphone|mediaProjection`) running in the background. Captures RAM-only 720px frames, enforces the confirmation gate, tracks undo snapshots (volume/clipboard + `Back` fallback), executes Gemini tool calls + `verify_action` visual checks, and exposes structured Task History.
-4. **`GliderOverlayManager.kt`**: Floating `TYPE_APPLICATION_OVERLAY` window with a clickable red timer pill (`● 00:00` to stop) and a non-touch-blocking gliding cursor + caption bubble.
-5. **`GliderAccessibilityService.kt`**: Injects real gestures (`tap`, `swipeDrag`, `drawMultiStroke`), types text (`ACTION_SET_TEXT`), navigates (`HOME`/`BACK`), and launches installed apps.
-6. **`GeminiLiveClient.kt` & `GeminiPlannerClient.kt`**: OkHttp WebSocket client to `models/gemini-4-live` (fallback `models/gemini-live-1`) plus fast single-pass `locateTarget` / `verifyScreen` (`thinkingBudget: 0`).
+3. **`ModelManager.kt`**: Enforces verified Google API surface compatibility (`Live WS` audio track vs `REST generateContent` track where Helium & Hydrogen run), persists user preferences in `SharedPreferences`, classifies errors (`fatal` auth stops immediately vs `quota`/`temporary`/`unsupported` cooldown & switch), and handles idle auto-return.
+4. **`GliderAgentService.kt`**: Foreground service (`microphone|mediaProjection`) running in the background. Captures RAM-only 720px frames, enforces the confirmation gate, handles live mid-session model switches (`ACTION_SWITCH_MODEL`), tracks undo snapshots (volume/clipboard + `Back` fallback), executes Gemini tool calls + `verify_action` visual checks, and exposes structured Task History.
+5. **`GliderOverlayManager.kt`**: Floating `TYPE_APPLICATION_OVERLAY` window with a clickable red timer pill (`● 00:00` to stop) and a non-touch-blocking gliding cursor + caption bubble.
+6. **`GliderAccessibilityService.kt`**: Injects real gestures (`tap`, `swipeDrag`, `drawMultiStroke`), types text (`ACTION_SET_TEXT`), navigates (`HOME`/`BACK`), and launches installed apps.
+7. **`GeminiLiveClient.kt` & `GeminiPlannerClient.kt`**: OkHttp WebSocket client with automatic multi-model fallback, `goAway` rotation, and user-role context carry-over, plus fast single-pass `locateTarget` / `verifyScreen` (`thinkingLevel: "minimal"` / `"low"`).
 
 ## API key options
 

@@ -89,6 +89,14 @@ def load_settings() -> dict[str, Any]:
         "voice_name": "Puck",
         "custom_instructions": "",
         "encrypted_api_key": "",
+        "live_primary_model": "gemini-4-live",
+        "live_fallback_order": ["gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview"],
+        "rest_primary_model": "gemini-helium",
+        "rest_fallback_order": ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        "auto_fallback": True,
+        "auto_return_primary": True,
+        "custom_live_models": [],
+        "custom_rest_models": [],
     }
     if not CONFIG_PATH.exists():
         return defaults

@@ -36,6 +36,7 @@ class GeminiLiveClient(
     interface Listener {
         fun onSocketOpen(usingModel: String) {}
         fun onReady(usingModel: String)
+        fun onModelSwitched(activeModelName: String, reason: String) {}
         fun onReconnecting(attempt: Int, maxAttempts: Int) {}
         fun onMetrics(connectMs: Long, responseMs: Long) {}
         fun onAudioChunk(pcm24k: ByteArray)
@@ -53,6 +54,9 @@ class GeminiLiveClient(
         .build()
 
     private val reconnectHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val contextLock = Any()
+    private val contextLog = ArrayDeque<String>()
+    private val triedThisRound = mutableSetOf<String>()
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -61,13 +65,21 @@ class GeminiLiveClient(
     @Volatile
     private var setupCompleted = false
     @Volatile
-    private var triedFallback = false
-    @Volatile
     private var userClosed = false
     @Volatile
-    private var activeModel = PRIMARY_MODEL
+    private var switchingSocket = false
     @Volatile
-    private var reconnectAttempts = 0
+    private var activeModelId = ModelManager.DEFAULT_LIVE_PRIMARY
+    @Volatile
+    private var activeModel = ModelManager.fullModelName(ModelManager.DEFAULT_LIVE_PRIMARY)
+    @Volatile
+    private var prevModelId = ""
+    @Volatile
+    private var lastSwitchReason = ""
+    @Volatile
+    private var carryContextPending = false
+    @Volatile
+    private var reconnectRounds = 0
     @Volatile
     private var connectStartMs = 0L
     @Volatile
@@ -76,50 +88,148 @@ class GeminiLiveClient(
     private var lastPromptMs = 0L
     @Volatile
     private var responseStartMs = 0L
+    @Volatile
+    private var lastSwitchMs = 0L
+    @Volatile
+    private var isIdle = true
+    @Volatile
+    private var inFlightTools = 0
+
+    private val autoReturnRunnable = object : Runnable {
+        override fun run() {
+            if (userClosed) return
+            val elapsed = System.currentTimeMillis() - lastSwitchMs
+            if (setupCompleted && isIdle && inFlightTools == 0 && elapsed >= 25_000L) {
+                val target = ModelManager.shouldAutoReturn(ModelManager.Track.LIVE, activeModelId)
+                if (target != null) {
+                    val label = ModelManager.displayName(target)
+                    switchModel(target, "$label available again (auto-return)")
+                    return
+                }
+            }
+            reconnectHandler.postDelayed(this, 10_000L)
+        }
+    }
 
     companion object {
         private const val TAG = "GliderLive"
-        private const val MAX_RECONNECTS = 4
-        // Primary: gemini-4-live fast synchronous BLOCKING mode (works on Free & Paid tiers,
-        // fires toolCall in < 1s without the upstream thinkingLevel=LOW filler-loop bug).
-        private const val PRIMARY_MODEL = "models/gemini-4-live"
-        private const val FALLBACK_MODEL = "models/gemini-live-1"
+        private const val MAX_ROUNDS = 3
     }
 
     fun queueSizeBytes(): Long = webSocket?.queueSize() ?: 0L
     fun lastMetrics(): Pair<Long, Long> = connectLatencyMs to responseStartMs
 
+    fun recordContext(note: String) {
+        val clean = note.trim().take(120)
+        if (clean.isEmpty()) return
+        synchronized(contextLock) {
+            contextLog.addLast(clean)
+            while (contextLog.size > 12) contextLog.removeFirst()
+        }
+    }
+
+    private fun contextSummary(): String = synchronized(contextLock) {
+        contextLog.toList().takeLast(8).joinToString(" | ")
+    }
+
+    fun setToolBusy(busy: Boolean) {
+        inFlightTools = if (busy) inFlightTools + 1 else (inFlightTools - 1).coerceAtLeast(0)
+        if (busy) isIdle = false
+    }
+
     fun connect() {
         userClosed = false
-        triedFallback = false
-        reconnectAttempts = 0
-        connectWithModel(PRIMARY_MODEL, enableThinking = false)
+        switchingSocket = false
+        reportedError = false
+        reconnectRounds = 0
+        triedThisRound.clear()
+        prevModelId = ""
+        lastSwitchReason = ""
+        carryContextPending = false
+        val first = ModelManager.pickCandidates(ModelManager.Track.LIVE).firstOrNull()
+            ?: ModelManager.livePrimary
+        triedThisRound.add(first)
+        connectWithModel(first, enableThinking = false)
+        reconnectHandler.removeCallbacks(autoReturnRunnable)
+        reconnectHandler.postDelayed(autoReturnRunnable, 15_000L)
     }
 
-    private fun isFatalAuthError(msg: String): Boolean {
-        val low = msg.lowercase()
-        return low.contains("api key") || low.contains("http 401") || low.contains("http 403") || low.contains("permission")
+    /** Seamlessly switches the live WebSocket to [modelId] while preserving context. */
+    fun switchModel(modelId: String, reason: String = "Manual selection"): Pair<Boolean, String> {
+        val mid = ModelManager.normalizeId(modelId)
+        if (ModelManager.BUILTIN_REST_MODELS.any { it.id == mid }) {
+            return false to "${ModelManager.displayName(mid)} does not support Live WebSocket audio streaming."
+        }
+        val spec = ModelManager.getSpec(mid) ?: return false to "Unknown Live model: $mid"
+        if (userClosed) return false to "Session is not active."
+        ModelManager.clearCooldown(mid)
+        triedThisRound.clear()
+        triedThisRound.add(mid)
+        prevModelId = activeModelId
+        lastSwitchReason = reason
+        carryContextPending = true
+        switchingSocket = true
+        reportedError = false
+        reconnectHandler.removeCallbacks(autoReturnRunnable)
+        val oldWs = webSocket
+        webSocket = null
+        try {
+            oldWs?.close(1000, "Switching model")
+        } catch (_: Exception) {
+            try { oldWs?.cancel() } catch (_: Exception) {}
+        }
+        switchingSocket = false
+        connectWithModel(spec.id, enableThinking = false)
+        reconnectHandler.postDelayed(autoReturnRunnable, 15_000L)
+        return true to spec.id
     }
 
-    private fun scheduleReconnect(reason: String): Boolean {
-        if (userClosed || isFatalAuthError(reason) || reconnectAttempts >= MAX_RECONNECTS) {
+    private fun tryFallbackOrReconnect(reason: String, httpCode: Int?): Boolean {
+        if (userClosed || switchingSocket) return true
+        val info = ModelManager.markError(ModelManager.Track.LIVE, activeModelId, httpCode, reason)
+        if (info.kind == "fatal") {
             return false
         }
-        reconnectAttempts++
-        val delayMs = minOf(6000L, 1000L * (1L shl (reconnectAttempts - 1)))
-        Log.w(TAG, "Auto-reconnecting ($reconnectAttempts/$MAX_RECONNECTS) in ${delayMs}ms: $reason")
-        listener.onReconnecting(reconnectAttempts, MAX_RECONNECTS)
-        reconnectHandler.postDelayed({
-            if (!userClosed) {
-                triedFallback = false
-                connectWithModel(PRIMARY_MODEL, enableThinking = false)
+        val switchMsg = "${ModelManager.displayName(activeModelId)} ${info.reason}"
+        val next = ModelManager.pickCandidates(ModelManager.Track.LIVE, exclude = triedThisRound).firstOrNull()
+        if (next != null) {
+            triedThisRound.add(next)
+            prevModelId = activeModelId
+            lastSwitchReason = switchMsg
+            carryContextPending = true
+            Log.w(TAG, "Switching Live model: $activeModelId -> $next ($switchMsg)")
+            listener.onReconnecting(triedThisRound.size, ModelManager.orderedChain(ModelManager.Track.LIVE).size)
+            reconnectHandler.post {
+                if (!userClosed) connectWithModel(next, enableThinking = false)
             }
+            return true
+        }
+        reconnectRounds++
+        if (reconnectRounds >= MAX_ROUNDS) {
+            lastSwitchReason = switchMsg
+            return false
+        }
+        val delayMs = minOf(6000L, 1500L * reconnectRounds)
+        triedThisRound.clear()
+        val retry = ModelManager.pickCandidates(ModelManager.Track.LIVE).firstOrNull()
+            ?: return false
+        triedThisRound.add(retry)
+        prevModelId = activeModelId
+        lastSwitchReason = switchMsg
+        carryContextPending = true
+        Log.w(TAG, "All candidates tried; round $reconnectRounds/$MAX_ROUNDS in ${delayMs}ms -> $retry")
+        listener.onReconnecting(reconnectRounds, MAX_ROUNDS)
+        reconnectHandler.postDelayed({
+            if (!userClosed) connectWithModel(retry, enableThinking = false)
         }, delayMs)
         return true
     }
 
-    private fun connectWithModel(model: String, enableThinking: Boolean) {
-        activeModel = model
+    private fun connectWithModel(modelId: String, enableThinking: Boolean) {
+        activeModelId = ModelManager.normalizeId(modelId)
+        activeModel = ModelManager.fullModelName(activeModelId)
+        val spec = ModelManager.getSpec(activeModelId)
+        val effThinking = enableThinking && (spec?.supportsThinkingLevel == true) && (spec?.syncToolsOnly != true)
         setupCompleted = false
         reportedError = false
         connectStartMs = System.currentTimeMillis()
@@ -128,74 +238,66 @@ class GeminiLiveClient(
         val url =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
 
-        Log.d(TAG, "Connecting to $model (thinking=$enableThinking)")
+        Log.d(TAG, "Connecting to $activeModel (thinking=$effThinking)")
         val request = Request.Builder().url(url).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket) return
                 connectLatencyMs = (System.currentTimeMillis() - connectStartMs).coerceAtLeast(1L)
-                Log.d(TAG, "Socket open for $model in ${connectLatencyMs}ms")
-                listener.onSocketOpen(model)
+                Log.d(TAG, "Socket open for $activeModel in ${connectLatencyMs}ms")
+                listener.onSocketOpen(activeModel)
                 listener.onMetrics(connectLatencyMs, responseStartMs)
-                val payload = buildSetupPayload(model, enableThinking).toString()
+                val payload = buildSetupPayload(activeModel, effThinking).toString()
                 ws.send(payload)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                handleServerMessage(ws, text, enableThinking)
+                handleServerMessage(ws, text, effThinking)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleServerMessage(ws, bytes.utf8(), enableThinking)
+                handleServerMessage(ws, bytes.utf8(), effThinking)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                Log.w(TAG, "Closing $model code=$code reason=$reason setupDone=$setupCompleted")
+                Log.w(TAG, "Closing $activeModel code=$code reason=$reason setupDone=$setupCompleted")
                 ws.close(code, reason)
-                if (ws !== webSocket) return
-                if (!userClosed && !setupCompleted && !triedFallback && code != 1000 && !isFatalAuthError(reason)) {
-                    triedFallback = true
-                    Log.w(TAG, "Falling back to $FALLBACK_MODEL (fast mode)")
-                    connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                if (ws !== webSocket || userClosed || switchingSocket) return
+                if (code != 1000 && tryFallbackOrReconnect(reason.ifBlank { "code $code" }, if (code == 1011) 503 else null)) {
                     return
                 }
-                if (!userClosed && setupCompleted && code != 1000 && scheduleReconnect(reason.ifBlank { "code $code" })) {
-                    return
-                }
-                if (code != 1000 && !reportedError && !userClosed) {
+                if (code != 1000 && !reportedError) {
                     reportedError = true
                     listener.onError(reason.ifBlank { "Closed (code $code)" })
                 }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                if (ws !== webSocket) return
+                if (ws !== webSocket || userClosed || switchingSocket) return
+                val httpCode = response?.code
                 val httpInfo = response?.let { "HTTP ${it.code}: ${it.message}" }
                 val msg = t.message?.takeIf { it.isNotBlank() } ?: httpInfo ?: "Connection failed"
-                Log.e(TAG, "Failure on $model: $msg", t)
+                Log.e(TAG, "Failure on $activeModel: $msg", t)
 
-                if (!userClosed && !setupCompleted && !triedFallback && !isFatalAuthError(msg)) {
-                    triedFallback = true
-                    Log.w(TAG, "Retrying with fallback $FALLBACK_MODEL")
-                    connectWithModel(FALLBACK_MODEL, enableThinking = false)
+                if (tryFallbackOrReconnect(msg, httpCode)) {
                     return
                 }
-                if (!userClosed && scheduleReconnect(msg)) {
-                    return
-                }
-                if (!reportedError && !userClosed) {
+                if (!reportedError) {
                     reportedError = true
-                    listener.onError(msg)
+                    listener.onError(
+                        if (ModelManager.classifyError(httpCode, msg).kind == "fatal") msg
+                        else "All configured Live models unavailable. Last error: $msg"
+                    )
                 }
                 listener.onClosed()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (ws !== webSocket) return
-                if (!userClosed && code != 1000 && !isFatalAuthError(reason)) {
-                    if (!setupCompleted && !triedFallback) return
-                    if (setupCompleted && reconnectAttempts > 0 && reconnectAttempts <= MAX_RECONNECTS) return
+                if (ws !== webSocket || userClosed || switchingSocket) return
+                if (code != 1000 && tryFallbackOrReconnect(reason.ifBlank { "code $code" }, null)) {
+                    return
                 }
-                if (code != 1000 && !reportedError && !userClosed) {
+                if (code != 1000 && !reportedError) {
                     reportedError = true
                     listener.onError(reason.ifBlank { "Closed (code $code)" })
                 }
@@ -561,7 +663,9 @@ class GeminiLiveClient(
     fun sendTextMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        recordContext("User: ${clean.take(90)}")
         lastPromptMs = System.currentTimeMillis()
+        isIdle = false
         val payload = JSONObject().put("realtimeInput", JSONObject().put("text", clean))
         webSocket?.send(payload.toString())
     }
@@ -601,25 +705,57 @@ class GeminiLiveClient(
             return
         }
 
+        if (json.has("goAway")) {
+            Log.w(TAG, "Server sent GoAway on $activeModel; rotating session with context")
+            if (!userClosed && !switchingSocket) {
+                switchModel(activeModelId, "Server rotation (GoAway)")
+            }
+            return
+        }
+
         json.optJSONObject("error")?.let { err ->
             val msg = err.optString("message", "Gemini Live error")
+            val code = if (err.has("code")) err.optInt("code") else null
             Log.e(TAG, "Server error on $activeModel: $msg")
-            if (!userClosed && !setupCompleted && !triedFallback && !isFatalAuthError(msg)) {
-                triedFallback = true
-                connectWithModel(FALLBACK_MODEL, enableThinking = false)
+            if (!userClosed && tryFallbackOrReconnect(msg, code)) {
                 return
             }
             if (!reportedError) {
                 reportedError = true
-                listener.onError(msg)
+                listener.onError(
+                    if (ModelManager.classifyError(code, msg).kind == "fatal") msg
+                    else "All configured Live models unavailable. Last error: $msg"
+                )
             }
             return
         }
 
         if (json.has("setupComplete")) {
             setupCompleted = true
-            reconnectAttempts = 0
+            reconnectRounds = 0
+            lastSwitchMs = System.currentTimeMillis()
+            val switchedFrom = prevModelId
+            val reason = lastSwitchReason
+            ModelManager.markActive(
+                ModelManager.Track.LIVE,
+                activeModelId,
+                reason.ifEmpty { if (switchedFrom.isEmpty()) "Ready" else "Fallback active" }
+            )
             Log.d(TAG, "Setup complete on $activeModel (thinking=$enableThinking)")
+            if (switchedFrom.isNotEmpty() && switchedFrom != activeModelId) {
+                listener.onModelSwitched(ModelManager.displayName(activeModelId), reason.ifEmpty { "Automatic fallback" })
+            }
+            if (carryContextPending) {
+                carryContextPending = false
+                val ctx = contextSummary()
+                if (ctx.isNotEmpty()) {
+                    val resumeText =
+                        "[Session continued from ${ModelManager.displayName(switchedFrom.ifEmpty { activeModelId })} " +
+                            "to ${ModelManager.displayName(activeModelId)}. Recent context: $ctx. " +
+                            "Continue helping naturally without greeting again.]"
+                    ws.send(JSONObject().put("realtimeInput", JSONObject().put("text", resumeText)).toString())
+                }
+            }
             listener.onReady(activeModel)
             return
         }
@@ -629,7 +765,11 @@ class GeminiLiveClient(
                 listener.onInterrupted()
             }
             content.optString("interactionStatus", "").takeIf { it.isNotEmpty() }?.let { st ->
+                isIdle = st.endsWith("IDLE")
                 listener.onInteractionStatus(st)
+            }
+            if (content.optBoolean("turnComplete", false)) {
+                isIdle = true
             }
             val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
@@ -651,6 +791,7 @@ class GeminiLiveClient(
                 val name = c.optString("name")
                 val args = c.optJSONObject("args") ?: JSONObject()
                 recordResponseStart()
+                isIdle = false
                 Log.d(TAG, "ToolCall: $name args=$args")
                 listener.onToolCall(id, name, args)
             }

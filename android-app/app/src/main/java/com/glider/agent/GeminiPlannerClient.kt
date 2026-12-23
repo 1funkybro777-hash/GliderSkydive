@@ -28,14 +28,12 @@ class GeminiPlannerClient(private val apiKey: String) {
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    // Fast low-latency models with thinkingBudget=0 so mobile feels snappy (~0.4-0.8s).
-    private val models = listOf("gemini-3.5-flash-lite", "gemini-helium")
 
     data class GroundHit(val px: Float, val py: Float, val label: String)
 
     /**
      * Finds the exact pixel center (px, py) of a described unlabeled button/icon inside
-     * [jpegBytes] using a single fast REST vision pass (no extra slow thinking tokens).
+     * [jpegBytes] using a single fast REST vision pass with ModelManager fallback.
      */
     fun locateTarget(
         jpegBytes: ByteArray,
@@ -55,40 +53,43 @@ class GeminiPlannerClient(private val apiKey: String) {
                 "with normalized 0..1000 coordinates tightly around ONLY that button/icon/row.\n" +
                 "If not visible, return {\"found\":false,\"label\":\"\",\"box_2d\":[]}."
 
-        val bodyJson = JSONObject()
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put(
-                            "parts",
-                            JSONArray()
-                                .put(JSONObject().put("text", prompt))
-                                .put(
-                                    JSONObject().put(
-                                        "inlineData",
-                                        JSONObject()
-                                            .put("mimeType", "image/jpeg")
-                                            .put("data", b64)
-                                    )
-                                )
-                        )
-                )
-            )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.0)
-                    .put("responseMimeType", "application/json")
-                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            )
-            .toString()
-
         val encodedKey = Uri.encode(apiKey.trim())
+        val candidates = ModelManager.pickCandidates(ModelManager.Track.REST)
+            .ifEmpty { ModelManager.DEFAULT_REST_FALLBACKS }
         var lastError: String? = null
+        var lastReason = ""
+        var triedPrev = ""
 
-        for (model in models) {
+        for (model in candidates) {
+            val genCfg = JSONObject()
+                .put("temperature", 0.0)
+                .put("responseMimeType", "application/json")
+            ModelManager.restThinkingConfig(model)?.let { genCfg.put("thinkingConfig", it) }
+
+            val bodyJson = JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray()
+                                    .put(JSONObject().put("text", prompt))
+                                    .put(
+                                        JSONObject().put(
+                                            "inlineData",
+                                            JSONObject()
+                                                .put("mimeType", "image/jpeg")
+                                                .put("data", b64)
+                                        )
+                                    )
+                            )
+                    )
+                )
+                .put("generationConfig", genCfg)
+                .toString()
+
             try {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
                 val req = Request.Builder()
@@ -98,8 +99,12 @@ class GeminiPlannerClient(private val apiKey: String) {
                 client.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
+                        val info = ModelManager.markError(ModelManager.Track.REST, model, resp.code, raw.take(200))
                         lastError = "$model HTTP ${resp.code}"
+                        lastReason = "${ModelManager.displayName(model)} ${info.reason}"
                         Log.w("GliderGrounder", "$lastError: ${raw.take(120)}")
+                        if (info.kind == "fatal") return null to lastError
+                        triedPrev = model
                         return@use
                     }
                     val text = JSONObject(raw).optJSONArray("candidates")
@@ -107,6 +112,11 @@ class GeminiPlannerClient(private val apiKey: String) {
                         ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
                     val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
                     val obj = JSONObject(cleaned)
+                    if (triedPrev.isNotEmpty()) {
+                        ModelManager.markActive(ModelManager.Track.REST, model, lastReason.ifEmpty { "Fallback active" })
+                    } else {
+                        ModelManager.markActive(ModelManager.Track.REST, model)
+                    }
                     if (!obj.optBoolean("found", false)) {
                         return null to "target_not_found:$desc"
                     }
@@ -123,7 +133,11 @@ class GeminiPlannerClient(private val apiKey: String) {
                     return GroundHit(px, py, label) to null
                 }
             } catch (e: Exception) {
+                val info = ModelManager.markError(ModelManager.Track.REST, model, null, e.message.orEmpty())
                 lastError = "$model error: ${e.message ?: "failed"}"
+                lastReason = "${ModelManager.displayName(model)} ${info.reason}"
+                if (info.kind == "fatal") return null to lastError
+                triedPrev = model
             }
         }
         return null to (lastError ?: "grounding_failed")
@@ -151,40 +165,43 @@ class GeminiPlannerClient(private val apiKey: String) {
                 "Return STRICT JSON ONLY:\n" +
                 "{\"verified\":true,\"observed\":\"short factual description of what is actually shown\"}"
 
-        val bodyJson = JSONObject()
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put(
-                            "parts",
-                            JSONArray()
-                                .put(JSONObject().put("text", prompt))
-                                .put(
-                                    JSONObject().put(
-                                        "inlineData",
-                                        JSONObject()
-                                            .put("mimeType", "image/jpeg")
-                                            .put("data", b64)
-                                    )
-                                )
-                        )
-                )
-            )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.0)
-                    .put("responseMimeType", "application/json")
-                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            )
-            .toString()
-
         val encodedKey = Uri.encode(apiKey.trim())
+        val candidates = ModelManager.pickCandidates(ModelManager.Track.REST)
+            .ifEmpty { ModelManager.DEFAULT_REST_FALLBACKS }
         var lastError: String? = null
+        var lastReason = ""
+        var triedPrev = ""
 
-        for (model in models) {
+        for (model in candidates) {
+            val genCfg = JSONObject()
+                .put("temperature", 0.0)
+                .put("responseMimeType", "application/json")
+            ModelManager.restThinkingConfig(model)?.let { genCfg.put("thinkingConfig", it) }
+
+            val bodyJson = JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray()
+                                    .put(JSONObject().put("text", prompt))
+                                    .put(
+                                        JSONObject().put(
+                                            "inlineData",
+                                            JSONObject()
+                                                .put("mimeType", "image/jpeg")
+                                                .put("data", b64)
+                                        )
+                                    )
+                            )
+                    )
+                )
+                .put("generationConfig", genCfg)
+                .toString()
+
             try {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
                 val req = Request.Builder()
@@ -194,8 +211,12 @@ class GeminiPlannerClient(private val apiKey: String) {
                 client.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
+                        val info = ModelManager.markError(ModelManager.Track.REST, model, resp.code, raw.take(200))
                         lastError = "$model HTTP ${resp.code}"
+                        lastReason = "${ModelManager.displayName(model)} ${info.reason}"
                         Log.w("GliderVerify", "$lastError: ${raw.take(120)}")
+                        if (info.kind == "fatal") return Triple(false, "verification_unavailable ($lastError)", lastError)
+                        triedPrev = model
                         return@use
                     }
                     val text = JSONObject(raw).optJSONArray("candidates")
@@ -203,6 +224,11 @@ class GeminiPlannerClient(private val apiKey: String) {
                         ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
                     val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
                     val obj = JSONObject(cleaned)
+                    if (triedPrev.isNotEmpty()) {
+                        ModelManager.markActive(ModelManager.Track.REST, model, lastReason.ifEmpty { "Fallback active" })
+                    } else {
+                        ModelManager.markActive(ModelManager.Track.REST, model)
+                    }
                     val verified = obj.optBoolean("verified", false)
                     val observed = obj.optString("observed", "")
                         .trim()
@@ -211,7 +237,11 @@ class GeminiPlannerClient(private val apiKey: String) {
                     return Triple(verified, observed, null)
                 }
             } catch (e: Exception) {
+                val info = ModelManager.markError(ModelManager.Track.REST, model, null, e.message.orEmpty())
                 lastError = "$model error: ${e.message ?: "failed"}"
+                lastReason = "${ModelManager.displayName(model)} ${info.reason}"
+                if (info.kind == "fatal") return Triple(false, "verification_unavailable ($lastError)", lastError)
+                triedPrev = model
             }
         }
         return Triple(false, "verification_unavailable (${lastError ?: "failed"})", lastError ?: "verification_failed")
@@ -237,32 +267,35 @@ class GeminiPlannerClient(private val apiKey: String) {
                 "Return STRICT JSON ONLY:\n" +
                 "{\"strokes\":[[{\"x\":500,\"y\":200},{\"x\":600,\"y\":400}]]}"
 
-        val bodyJson = JSONObject()
-            .put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
-            )
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", "Draw: $description")))
-                )
-            )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.2)
-                    .put("responseMimeType", "application/json")
-                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            )
-            .toString()
-
         val encodedKey = Uri.encode(apiKey.trim())
+        val candidates = ModelManager.pickCandidates(ModelManager.Track.REST)
+            .ifEmpty { ModelManager.DEFAULT_REST_FALLBACKS }
         var lastError: String? = null
+        var lastReason = ""
+        var triedPrev = ""
 
-        for (model in models) {
+        for (model in candidates) {
+            val genCfg = JSONObject()
+                .put("temperature", 0.2)
+                .put("responseMimeType", "application/json")
+            ModelManager.restThinkingConfig(model)?.let { genCfg.put("thinkingConfig", it) }
+
+            val bodyJson = JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
+                )
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", "Draw: $description")))
+                    )
+                )
+                .put("generationConfig", genCfg)
+                .toString()
+
             try {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
                 val req = Request.Builder()
@@ -272,8 +305,12 @@ class GeminiPlannerClient(private val apiKey: String) {
                 client.newCall(req).execute().use { resp ->
                     val rawResp = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
+                        val info = ModelManager.markError(ModelManager.Track.REST, model, resp.code, rawResp.take(200))
                         lastError = "$model HTTP ${resp.code}: ${rawResp.take(140)}"
+                        lastReason = "${ModelManager.displayName(model)} ${info.reason}"
                         Log.e("GliderPlanner", lastError!!)
+                        if (info.kind == "fatal") return emptyList<List<PointF>>() to lastError
+                        triedPrev = model
                         return@use
                     }
                     val parsed = JSONObject(rawResp)
@@ -285,17 +322,28 @@ class GeminiPlannerClient(private val apiKey: String) {
                         ?.optString("text")
                     if (text.isNullOrBlank()) {
                         lastError = "$model returned empty text"
+                        triedPrev = model
                         return@use
                     }
                     val strokes = parseStrokes(text, cx, cy, rx, ry)
                     if (strokes.isNotEmpty()) {
+                        if (triedPrev.isNotEmpty()) {
+                            ModelManager.markActive(ModelManager.Track.REST, model, lastReason.ifEmpty { "Fallback active" })
+                        } else {
+                            ModelManager.markActive(ModelManager.Track.REST, model)
+                        }
                         return GliderDrawingPlugin.smoothStrokes(strokes, samplesPerSeg = 3) to null
                     }
                     lastError = "$model returned 0 valid strokes"
+                    triedPrev = model
                 }
             } catch (e: Exception) {
+                val info = ModelManager.markError(ModelManager.Track.REST, model, null, e.message.orEmpty())
                 lastError = "$model error: ${e.message ?: "failed"}"
+                lastReason = "${ModelManager.displayName(model)} ${info.reason}"
                 Log.e("GliderPlanner", lastError!!, e)
+                if (info.kind == "fatal") return emptyList<List<PointF>>() to lastError
+                triedPrev = model
             }
         }
         return emptyList<List<PointF>>() to (lastError ?: "sketch_failed")

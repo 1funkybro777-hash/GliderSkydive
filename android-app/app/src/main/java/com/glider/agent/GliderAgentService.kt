@@ -86,6 +86,7 @@ class GliderAgentService : Service() {
         const val ACTION_APPROVE_PENDING = "com.glider.agent.ACTION_APPROVE_PENDING"
         const val ACTION_DISMISS_PENDING = "com.glider.agent.ACTION_DISMISS_PENDING"
         const val ACTION_UNDO_LAST = "com.glider.agent.ACTION_UNDO_LAST"
+        const val ACTION_SWITCH_MODEL = "com.glider.agent.ACTION_SWITCH_MODEL"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_SPEAK_REPLIES = "speak_replies"
@@ -97,6 +98,7 @@ class GliderAgentService : Service() {
         const val EXTRA_CUSTOM_INSTRUCTIONS = "custom_instructions"
         const val EXTRA_TEXT_COMMAND = "text_command"
         const val EXTRA_PENDING_ID = "pending_id"
+        const val EXTRA_MODEL_ID = "model_id"
 
         private const val CHANNEL_ID = "glider_live_channel"
         private const val NOTIF_ID = 1001
@@ -410,7 +412,23 @@ class GliderAgentService : Service() {
                     overlay?.showBubble("Sent: ${text.take(22)}")
                 }
             }
+            ACTION_SWITCH_MODEL -> {
+                ModelManager.ensureLoaded(this)
+                val targetId = intent.getStringExtra(EXTRA_MODEL_ID)?.trim().orEmpty()
+                if (targetId.isNotEmpty()) {
+                    val (ok, msg) = ModelManager.setPrimary(this, ModelManager.Track.LIVE, targetId, "Manual selection")
+                    if (!ok) {
+                        showToast(msg)
+                    } else if (isRunning) {
+                        val (swOk, swMsg) = geminiClient?.switchModel(targetId, "Manual switch") ?: (false to "Not running")
+                        if (!swOk) showToast(swMsg)
+                        else overlay?.showBubble("Active: ${ModelManager.displayName(targetId).take(14)}")
+                    }
+                }
+                if (!isRunning) stopSelf()
+            }
             ACTION_START -> {
+                ModelManager.ensureLoaded(this)
                 micMuted = false
                 speakReplies = intent.getBooleanExtra(EXTRA_SPEAK_REPLIES, true)
                 shareScreenImages = intent.getBooleanExtra(EXTRA_SHARE_SCREEN, true)
@@ -515,6 +533,8 @@ class GliderAgentService : Service() {
                 override fun onReady(usingModel: String) {
                     if (!isRunning) return
                     Log.d(TAG, "Ready with model=$usingModel")
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification())
                     overlay?.showBubble(if (teachingMode) "Teaching Mode" else "Listening")
                     if (!projectionStarted) {
                         projectionStarted = true
@@ -535,6 +555,14 @@ class GliderAgentService : Service() {
                     } else {
                         forceNextFrame = true
                     }
+                }
+
+                override fun onModelSwitched(activeModelName: String, reason: String) {
+                    if (!isRunning) return
+                    overlay?.showBubble("Model: ${activeModelName.take(16)}")
+                    showToast("Switched to $activeModelName — $reason")
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification())
                 }
 
                 override fun onReconnecting(attempt: Int, maxAttempts: Int) {
@@ -685,7 +713,12 @@ class GliderAgentService : Service() {
             return
         }
 
-        val response = executeApprovedDirectly(name, args, sensitive)
+        geminiClient?.setToolBusy(true)
+        val response = try {
+            executeApprovedDirectly(name, args, sensitive)
+        } finally {
+            geminiClient?.setToolBusy(false)
+        }
 
         totalActions++
         val failed = response.has("error") || response.has("blocked") || (response.has("verified") && !response.optBoolean("verified", true))
@@ -707,6 +740,9 @@ class GliderAgentService : Service() {
             updateHistory(matchedPendingId, statusStr, detail = detail, undoable = undoable)
         } else {
             addHistory(name, statusStr, detail, undoable = undoable)
+        }
+        if (!sensitive) {
+            geminiClient?.recordContext("$name(${detail.take(40)}) -> $statusStr")
         }
         geminiClient?.sendToolResponse(callId, name, response)
     }
@@ -1362,10 +1398,11 @@ class GliderAgentService : Service() {
             muteIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val activeLabel = ModelManager.displayName(ModelManager.activeLiveModel)
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Glider is active")
-            .setContentText(if (micMuted) "Mic muted · Gemini 4 Live" else "Gemini 4 Live · Fast Control")
+            .setContentText(if (micMuted) "Mic muted · $activeLabel" else "$activeLabel · Fast Control")
             .setOngoing(true)
             .addAction(android.R.drawable.ic_lock_silent_mode, if (micMuted) "Unmute" else "Mute", mutePending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
