@@ -151,22 +151,24 @@ object GliderSystemPlugin {
 
         parseExpr = {
             var x = parseTerm()
-            while (true) {
-                x = when {
-                    eat('+') -> x + parseTerm()
-                    eat('-') -> x - parseTerm()
-                    else -> return@parseExpr x
+            var more = true
+            while (more) {
+                when {
+                    eat('+') -> x += parseTerm()
+                    eat('-') -> x -= parseTerm()
+                    else -> more = false
                 }
             }
             x
         }
         parseTerm = {
             var x = parsePower()
-            while (true) {
-                x = when {
-                    eat('*') -> x * parsePower()
-                    eat('/') -> x / parsePower()
-                    else -> return@parseTerm x
+            var more = true
+            while (more) {
+                when {
+                    eat('*') -> x *= parsePower()
+                    eat('/') -> x /= parsePower()
+                    else -> more = false
                 }
             }
             x
