@@ -253,6 +253,69 @@ def is_kill_hotkey_pressed() -> bool:
         return False
 
 
+class _EdgeHotkey:
+    """Detects a clean rising-edge global hotkey press without repeating while held."""
+
+    def __init__(self, vks: Tuple[int, ...]) -> None:
+        self._vks = vks
+        self._was_down = False
+
+    def poll(self) -> bool:
+        if not IS_WINDOWS:
+            return False
+        try:
+            gaks = ctypes.windll.user32.GetAsyncKeyState
+            down = all(bool(gaks(vk) & 0x8000) for vk in self._vks)
+        except Exception:
+            return False
+        fired = down and not self._was_down
+        self._was_down = down
+        return fired
+
+
+class DoubleEscDetector:
+    """Skydive-style hard stop: press Esc twice within 0.65 s."""
+
+    def __init__(self, window_s: float = 0.65) -> None:
+        self._window_s = window_s
+        self._edge = _EdgeHotkey((0x1B,))
+        self._last_tap = 0.0
+
+    def poll(self) -> bool:
+        if not self._edge.poll():
+            return False
+        now = time.monotonic()
+        if now - self._last_tap <= self._window_s:
+            self._last_tap = 0.0
+            return True
+        self._last_tap = now
+        return False
+
+
+_MUTE_HOTKEY = _EdgeHotkey((0x11, 0x12, 0x4D))   # Ctrl+Alt+M
+_FOCUS_HOTKEY = _EdgeHotkey((0x11, 0x12, 0x20))  # Ctrl+Alt+Space
+
+
+def is_mute_hotkey_pressed() -> bool:
+    return _MUTE_HOTKEY.poll()
+
+
+def is_focus_hotkey_pressed() -> bool:
+    return _FOCUS_HOTKEY.poll()
+
+
+def compute_frame_diff(img_a: Image.Image, img_b: Image.Image) -> float:
+    """Fast RAM-only mean absolute pixel difference (0..255) on a 120x68 grayscale thumbnail."""
+    try:
+        ta = list(img_a.resize((120, 68), Image.Resampling.BILINEAR).convert("L").getdata())
+        tb = list(img_b.resize((120, 68), Image.Resampling.BILINEAR).convert("L").getdata())
+        if not ta or len(ta) != len(tb):
+            return 0.0
+        return sum(abs(a - b) for a, b in zip(ta, tb)) / float(len(ta))
+    except Exception:
+        return 0.0
+
+
 def _find_browser_exe() -> Optional[str]:
     if not IS_WINDOWS:
         return shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("firefox")
@@ -341,6 +404,18 @@ class DesktopActions:
         self.speed_mode = speed_mode
         self.screen_w, self.screen_h = self._query_screen_size()
         self.last_input_blocked = False
+        self._last_bot_pos: Optional[Tuple[int, int]] = None
+        self._last_bot_time: float = 0.0
+
+    def user_moved_mouse(self, threshold_px: int = 42, recent_window_s: float = 3.0) -> bool:
+        """Returns True if the human user moved the physical mouse away from Glider's last position."""
+        if self._last_bot_pos is None:
+            return False
+        if (time.monotonic() - self._last_bot_time) > recent_window_s:
+            return False
+        cx, cy = self._get_cursor_pos()
+        bx, by = self._last_bot_pos
+        return (abs(cx - bx) > threshold_px) or (abs(cy - by) > threshold_px)
 
     def _query_screen_size(self) -> Tuple[int, int]:
         if IS_WINDOWS:
@@ -390,6 +465,8 @@ class DesktopActions:
     def _set_cursor_pos(self, px: int, py: int) -> bool:
         ix = max(0, min(self.screen_w - 1, int(px)))
         iy = max(0, min(self.screen_h - 1, int(py)))
+        self._last_bot_pos = (ix, iy)
+        self._last_bot_time = time.monotonic()
         if IS_WINDOWS:
             ok = bool(ctypes.windll.user32.SetCursorPos(ix, iy))
             if not ok:
@@ -905,6 +982,99 @@ class DesktopActions:
             if key == name or (len(key.split()) <= 2 and name in key):
                 return generate_strokes(name, cx, cy, r, r)
         return None
+
+    def resolve_user_path(self, raw: str) -> Path:
+        p = (raw or "").strip().strip('"')
+        home = Path.home()
+        shortcuts = {
+            "desktop": home / "Desktop",
+            "downloads": home / "Downloads",
+            "documents": home / "Documents",
+            "pictures": home / "Pictures",
+            "videos": home / "Videos",
+            "music": home / "Music",
+            "home": home,
+        }
+        low = p.lower().replace("/", "\\")
+        if low in shortcuts:
+            return shortcuts[low]
+        for key, base in shortcuts.items():
+            if low.startswith(key + "\\"):
+                return base / p[len(key) + 1:]
+        return Path(os.path.expandvars(os.path.expanduser(p or str(home / "Downloads"))))
+
+    def file_action(self, action: str, path: str, dest: str = "", pattern: str = "*") -> dict:
+        """Deterministic file organizer (list, mkdir, move, sort_by_type) — zero misclicks."""
+        act = (action or "").strip().lower()
+        src = self.resolve_user_path(path)
+
+        if act == "list":
+            if not src.exists():
+                return {"error": f"not_found:{src}"}
+            if not src.is_dir():
+                return {"status": "ok", "file": src.name, "size": src.stat().st_size}
+            items = []
+            for child in sorted(src.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:60]:
+                items.append(f"{child.name}/" if child.is_dir() else child.name)
+            return {"status": "ok", "path": str(src), "count": len(items), "items": items}
+
+        if act == "mkdir":
+            target = src if not dest else (src / dest)
+            target.mkdir(parents=True, exist_ok=True)
+            return {"status": "created", "path": str(target)}
+
+        if act == "move":
+            if not src.exists():
+                return {"error": f"source_not_found:{src}"}
+            dst = self.resolve_user_path(dest)
+            if src.is_dir() and pattern and pattern != "*":
+                dst.mkdir(parents=True, exist_ok=True)
+                moved = 0
+                for f in list(src.glob(pattern)):
+                    if f.is_file():
+                        target = dst / f.name
+                        if target.exists():
+                            target = dst / f"{f.stem}_{int(time.time())}{f.suffix}"
+                        shutil.move(str(f), str(target))
+                        moved += 1
+                return {"status": "moved_pattern", "count": moved, "pattern": pattern, "dest": str(dst)}
+            if dst.exists() and dst.is_dir():
+                dst = dst / src.name
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            return {"status": "moved", "src": str(src), "dest": str(dst)}
+
+        if act == "sort_by_type":
+            if not src.is_dir():
+                return {"error": f"not_a_directory:{src}"}
+            buckets = {
+                "PDFs": {".pdf"},
+                "Documents": {".doc", ".docx", ".txt", ".rtf", ".odt", ".xls", ".xlsx", ".csv", ".ppt", ".pptx"},
+                "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic"},
+                "Videos": {".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv"},
+                "Audio": {".mp3", ".wav", ".flac", ".m4a", ".ogg"},
+                "Archives": {".zip", ".rar", ".7z", ".tar", ".gz"},
+                "Installers": {".exe", ".msi"},
+            }
+            counts: dict[str, int] = {}
+            for child in list(src.iterdir()):
+                if not child.is_file():
+                    continue
+                ext = child.suffix.lower()
+                folder = next((k for k, exts in buckets.items() if ext in exts), None)
+                if not folder:
+                    continue
+                target_dir = src / folder
+                target_dir.mkdir(exist_ok=True)
+                target = target_dir / child.name
+                if target.exists():
+                    target = target_dir / f"{child.stem}_{int(time.time())}{child.suffix}"
+                shutil.move(str(child), str(target))
+                counts[folder] = counts.get(folder, 0) + 1
+            return {"status": "sorted", "path": str(src), "moved": counts}
+
+        return {"error": f"unknown_file_action:{act}"}
 
     def run_self_test(self) -> str:
         """Tests screen capture, cursor control, and SendInput without modifying anything."""

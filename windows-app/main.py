@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -26,10 +26,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -270,8 +272,11 @@ class GliderMainWindow(QMainWindow):
         self._settings = load_settings()
         self._agent: Optional[GliderLiveAgent] = None
         self._overlay = GliderDesktopOverlay(on_stop=self._stop_session)
+        self._quitting = False
+        self._tray: Optional[QSystemTrayIcon] = None
 
         self._build_ui()
+        self._setup_tray()
         self._refresh_key_status()
         self._set_running_ui(False)
 
@@ -358,6 +363,12 @@ class GliderMainWindow(QMainWindow):
         send_btn.clicked.connect(self._send_live_command)
         cmd_row.addWidget(self._cmd_input, 1)
         cmd_row.addWidget(send_btn)
+        self._mute_btn = QPushButton("Mute Mic")
+        self._mute_btn.setObjectName("ghostBtn")
+        self._mute_btn.setCheckable(True)
+        self._mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mute_btn.clicked.connect(self._toggle_mic_mute)
+        cmd_row.addWidget(self._mute_btn)
         cmd_l.addLayout(cmd_row)
         self._cmd_card.setVisible(False)
         layout.addWidget(self._cmd_card)
@@ -387,6 +398,11 @@ class GliderMainWindow(QMainWindow):
         self._chk_teach.setChecked(bool(self._settings.get("teaching_mode", False)))
         self._chk_teach.toggled.connect(self._persist_settings)
         pref_l.addWidget(self._chk_teach)
+
+        self._chk_confirm = QCheckBox("Pause before risky actions (send / delete / payment)")
+        self._chk_confirm.setChecked(bool(self._settings.get("confirm_sensitive", False)))
+        self._chk_confirm.toggled.connect(self._persist_settings)
+        pref_l.addWidget(self._chk_confirm)
 
         self._chk_think = QCheckBox("Thinking Mode (Beta — keep OFF for reliable actions)")
         self._chk_think.setChecked(bool(self._settings.get("thinking_mode", False)))
@@ -460,7 +476,10 @@ class GliderMainWindow(QMainWindow):
         ci_row.addWidget(save_ci_btn)
         pref_l.addLayout(ci_row)
 
-        privacy = QLabel("Zero media retention — frames & audio stay in RAM only. Click red pill or press Ctrl+Shift+X to stop.")
+        privacy = QLabel(
+            "Zero media retention — frames & audio stay in RAM only. "
+            "Stop: red pill, Ctrl+Shift+X, or double Esc.  Mute mic: Ctrl+Alt+M.  Type/focus: Ctrl+Alt+Space."
+        )
         privacy.setObjectName("privacyNote")
         privacy.setWordWrap(True)
         pref_l.addWidget(privacy)
@@ -613,6 +632,7 @@ class GliderMainWindow(QMainWindow):
         self._settings["speak_replies"] = self._chk_speak.isChecked()
         self._settings["share_screen"] = self._chk_screen.isChecked()
         self._settings["teaching_mode"] = self._chk_teach.isChecked()
+        self._settings["confirm_sensitive"] = self._chk_confirm.isChecked()
         self._settings["thinking_mode"] = self._chk_think.isChecked()
         self._settings["stream_mode"] = self._current_stream_mode()
         self._settings["speed_mode"] = self._current_speed()
@@ -713,6 +733,57 @@ class GliderMainWindow(QMainWindow):
         else:
             self._start_session()
 
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self.windowIcon(), self)
+        tray.setToolTip("Glider Desktop")
+        menu = QMenu(self)
+        act_open = QAction("Open Glider", self)
+        act_open.triggered.connect(self._restore_window)
+        self._tray_toggle_act = QAction("Start Glider", self)
+        self._tray_toggle_act.triggered.connect(self._on_toggle_clicked)
+        self._tray_mute_act = QAction("Mute Mic (Ctrl+Alt+M)", self)
+        self._tray_mute_act.triggered.connect(self._toggle_mic_mute)
+        act_clear = QAction("Clear Drawings", self)
+        act_clear.triggered.connect(self._overlay.clear_shapes)
+        act_quit = QAction("Quit Glider", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_open)
+        menu.addSeparator()
+        menu.addAction(self._tray_toggle_act)
+        menu.addAction(self._tray_mute_act)
+        menu.addAction(act_clear)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._restore_window()
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+            else None
+        )
+        tray.show()
+        self._tray = tray
+
+    def _toggle_mic_mute(self) -> None:
+        if self._agent and self._agent.is_running:
+            self._agent.toggle_mic_muted()
+
+    def _sync_mic_ui(self, muted: bool) -> None:
+        self._mute_btn.setChecked(muted)
+        self._mute_btn.setText("Unmute Mic" if muted else "Mute Mic")
+        if self._tray is not None:
+            self._tray_mute_act.setText("Unmute Mic (Ctrl+Alt+M)" if muted else "Mute Mic (Ctrl+Alt+M)")
+
+    def _quit_app(self) -> None:
+        self._quitting = True
+        if self._agent and self._agent.is_running:
+            self._agent.stop()
+        self._overlay.hide()
+        if self._tray is not None:
+            self._tray.hide()
+        QApplication.quit()
+
     def _start_session(self) -> None:
         self._clear_error()
         api_key = resolve_api_key()
@@ -730,6 +801,7 @@ class GliderMainWindow(QMainWindow):
             share_screen=self._chk_screen.isChecked(),
             teaching_mode=self._chk_teach.isChecked(),
             thinking_mode=self._chk_think.isChecked(),
+            confirm_sensitive=self._chk_confirm.isChecked(),
             stream_mode=self._current_stream_mode(),
             speed_mode=self._current_speed(),
             voice_name=str(self._settings.get("voice_name", "Puck")),
@@ -739,17 +811,28 @@ class GliderMainWindow(QMainWindow):
         agent.cursor_moved.connect(self._overlay.move_cursor)
         agent.shape_added.connect(self._overlay.add_shape)
         agent.shapes_cleared.connect(self._overlay.clear_shapes)
+        agent.shape_restyled.connect(self._overlay.restyle_shapes)
+        agent.mic_mute_changed.connect(self._sync_mic_ui)
+        agent.focus_launcher_requested.connect(self._restore_and_focus_cmd)
         agent.error_occurred.connect(self._on_agent_error)
         agent.session_stopped.connect(self._on_session_stopped)
         agent.log_event.connect(self._append_log)
         agent.stats_changed.connect(self._update_stats)
 
         self._log_box.clear()
+        self._sync_mic_ui(False)
         self._agent = agent
         self._overlay.show()
         self._set_running_ui(True)
+        if self._tray is not None:
+            self._tray_toggle_act.setText("Stop Glider")
         agent.start()
         self.showMinimized()
+
+    def _restore_and_focus_cmd(self) -> None:
+        self._restore_window()
+        if self._cmd_card.isVisible():
+            self._cmd_input.setFocus()
 
     def _append_log(self, line: str) -> None:
         self._log_box.appendPlainText(line)
@@ -760,9 +843,13 @@ class GliderMainWindow(QMainWindow):
         admin_txt = "Yes" if is_admin() else "No"
         teach = " | TEACHING ON" if data.get("teaching") else ""
         res = data.get("res", "Auto")
+        mic = "MUTED" if data.get("mic_muted") else "LIVE"
+        elapsed = int(data.get("elapsed", 0))
+        mm, ss = divmod(elapsed, 60)
         self._stats_label.setText(
-            f"Model: {data.get('model', '—')}  |  Res: {res}  |  Frames: {data.get('frames', 0)}  |  "
-            f"Actions: {data.get('tools', 0)}  |  Admin: {admin_txt}{teach}"
+            f"{mm:02d}:{ss:02d}  |  {data.get('model', '—')}  |  {res}  |  "
+            f"Mic: {mic}  |  Frames: {data.get('frames', 0)}  |  Actions: {data.get('tools', 0)}  |  "
+            f"Admin: {admin_txt}{teach}"
         )
 
     def _run_mouse_test(self) -> None:
@@ -797,6 +884,9 @@ class GliderMainWindow(QMainWindow):
             self._agent.stop()
         self._overlay.hide()
         self._set_running_ui(False)
+        if self._tray is not None:
+            self._tray_toggle_act.setText("Start Glider")
+        self._sync_mic_ui(False)
         self._restore_window()
 
     def _on_agent_error(self, message: str) -> None:
@@ -808,8 +898,12 @@ class GliderMainWindow(QMainWindow):
     def _on_session_stopped(self) -> None:
         self._overlay.hide()
         self._set_running_ui(False)
+        if self._tray is not None:
+            self._tray_toggle_act.setText("Start Glider")
+        self._sync_mic_ui(False)
         self._agent = None
-        self._restore_window()
+        if not self._quitting:
+            self._restore_window()
 
     def _restore_window(self) -> None:
         if self.isMinimized():
@@ -827,6 +921,11 @@ class GliderMainWindow(QMainWindow):
             self._cmd_input.clear()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        # While active, closing the window minimizes to the Windows taskbar tray (Skydive behavior).
+        if not self._quitting and self._tray is not None and self._agent and self._agent.is_running:
+            event.ignore()
+            self.hide()
+            return
         if self._agent and self._agent.is_running:
             self._agent.stop()
         self._overlay.hide()

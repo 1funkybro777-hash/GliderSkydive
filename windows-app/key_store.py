@@ -83,6 +83,7 @@ def load_settings() -> dict[str, Any]:
         "share_screen": True,
         "teaching_mode": False,
         "thinking_mode": False,
+        "confirm_sensitive": False,
         "stream_mode": "auto",
         "speed_mode": "balanced",
         "voice_name": "Puck",

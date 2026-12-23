@@ -1,18 +1,21 @@
 # Glider Desktop (Windows 10/11)
 
-Native Windows companion to **Glider Android**, powered by **Gemini Live 1** (`models/gemini-live-1` with native Thinking Mode and automatic fallback to `models/gemini-4-live`).
+Native Windows companion to **Glider Android**, powered by **Gemini 4 Live** (`models/gemini-4-live` fast synchronous `BLOCKING` mode by default, with fallback to `models/gemini-live-1`).
 
 ## Features
-- **Live screen vision & voice**: Streams RAM-only 960px JPEG frames and 16 kHz mic audio with 24 kHz spoken replies (zero disk/media retention).
-- **Autonomous Windows control**: Smooth mouse glide, click/double/right-click, drag, scroll, Unicode/Hindi-safe typing via clipboard paste, hotkeys, app launcher (aliases, PATH, Start Menu shortcuts), URL opener, and window switching.
-- **Clean floating overlay**: Click-through vector drawing canvas, gliding cursor bubble, and a top-left red emergency stop pill (`● 00:00`).
-- **Smooth parametric & AI vector drawing**: Built-in templates (`circle`, `house`, `tree`, `car`, `cat`, `fish`, `rocket`, `scenery`, `butterfly`, etc.) plus `gemini-3.5-flash-lite` AI vector sketching for custom drawings.
-- **Teaching Mode & Speed presets**: Deliberate, Balanced, or Fast pacing, persistent custom instructions, and highlight-only Teaching Mode.
+- **Network-adaptive max screen resolution**: Automatically scales live RAM-only JPEG capture from `960px q62` (`LOW`) up to full native monitor resolution (`2560px q88`, `4:4:4` chroma, `ULTRA`) using `LANCZOS` resampling—plus manual `Auto (Max) | Native | 1280p | 960p` selector.
+- **2-pass vision-grounded clicking (`click_target`) + verification**: Captures full native-res frames and runs automatic zoomed-crop refinement for tiny icons (YouTube Settings gear, Quality, 1080p), then checks post-click pixel diff (`screenChanged`).
+- **Autonomous Windows & File Explorer control**: Native Win32 `SendInput`/`SetCursorPos`, Unicode/Hindi typing, hotkeys, app/URL launching, window switching, and deterministic `file_action` (`list`, `mkdir`, `move`, `sort_by_type` for PDFs/media/docs).
+- **Skydive-style desktop ergonomics**: Windows taskbar **system tray menu**, **human mouse override** (yields when you move the physical mouse), **mic mute toggle (`Ctrl+Alt+M`)** to save quota, **quick type/focus (`Ctrl+Alt+Space`)**, verbal **overlay color restyling (`restyle_drawings`)**, **prompt-injection defense**, and optional **"Pause before risky actions"** toggle.
+- **Smooth & AI vector drawing**: Auto-detects blank Paint/Whiteboard canvas bounds so strokes never spill onto toolbars; built-in templates + `gemini-3.8-flash` AI vector sketching.
+- **Clean floating overlay**: Click-through vector drawing canvas, gliding cursor bubble, and top-left red emergency stop pill (`● 00:00`).
 - **DPAPI-encrypted API key storage**: Saved at `%LOCALAPPDATA%\GliderDesktop\settings.json` encrypted with your Windows account via DPAPI.
 
-## Emergency Stop & Diagnostics
-- Click the top-left red **`● 00:00`** pill, OR press **`Ctrl+Shift+X`**.
-- Inside the launcher, **Diagnostics & Self-Test** provides **`Test Mouse`**, **`Test YouTube`**, **`Open Log`** (`%LOCALAPPDATA%\GliderDesktop\glider.log`), and live model/frame/action counters.
+## Shortcuts, Emergency Stop & Diagnostics
+- **Hard stop**: Click the red **`● 00:00`** pill, press **`Ctrl+Shift+X`**, or tap **`Esc` twice** within 0.65 s.
+- **Mute / Unmute Mic**: **`Ctrl+Alt+M`** (or launcher / tray menu) to prevent idle listening from burning API quota.
+- **Type mid-session / open launcher**: **`Ctrl+Alt+Space`** or double-click the taskbar tray icon.
+- **Diagnostics & Self-Test**: Launcher includes **`Test Mouse`**, **`Test YouTube`**, **`Open Log`** (`%LOCALAPPDATA%\GliderDesktop\glider.log`), live session timer, resolution readout, mic status, frame count, and action count.
 - If a target window requires administrator rights (e.g., Task Manager or elevated Command Prompt), right-click `Glider.exe` → **Run as administrator**.
 
 ## Option 1: Download Prebuilt `Glider.exe` from GitHub Actions

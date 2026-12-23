@@ -123,6 +123,13 @@ class _DrawCanvasWindow(QWidget):
         self._shapes.clear()
         self.update()
 
+    def restyle_shapes(self, color: str) -> None:
+        if not color:
+            return
+        for s in self._shapes:
+            s["color"] = color
+        self.update()
+
     def set_cursor_state(self, x: float, y: float, text: Optional[str] = None) -> None:
         self._cursor_x = max(12.0, min(self.width() - 160.0, float(x)))
         self._cursor_y = max(32.0, min(self.height() - 48.0, float(y)))
@@ -308,3 +315,6 @@ class GliderDesktopOverlay:
 
     def clear_shapes(self) -> None:
         self._canvas.clear_shapes()
+
+    def restyle_shapes(self, color: str) -> None:
+        self._canvas.restyle_shapes(color)
