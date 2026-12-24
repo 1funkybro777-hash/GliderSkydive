@@ -58,6 +58,7 @@ jobs:
           p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', '', True)
           assert 'thinkingConfig' not in p['setup']['generationConfig']
           assert 'contextWindowCompression' in p['setup'] and 'sessionResumption' in p['setup']
+          assert p['setup']['realtimeInputConfig']['automaticActivityDetection']['silenceDurationMs'] == 320
           names = {d['name'] for d in p['setup']['tools'][0]['functionDeclarations']}
           assert all(d['behavior'] == 'BLOCKING' for d in p['setup']['tools'][0]['functionDeclarations'])
           assert {'click_target', 'restyle_drawings', 'file_action', 'draw_text', 'system_control', 'verify_action'}.issubset(names)

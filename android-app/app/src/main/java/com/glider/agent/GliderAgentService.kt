@@ -237,6 +237,31 @@ class GliderAgentService : Service() {
     private var failedActions = 0
     @Volatile
     private var projectionStarted = false
+    @Volatile
+    private var lastActivityMs = 0L
+    @Volatile
+    private var idleQuotaSaved = false
+
+    private fun markActivity() {
+        lastActivityMs = System.currentTimeMillis()
+        idleQuotaSaved = false
+    }
+
+    private fun pcmRms(buf: ByteArray, length: Int): Double {
+        val samples = length / 2
+        if (samples <= 0) return 0.0
+        var sumSq = 0.0
+        var i = 0
+        while (i + 1 < length) {
+            val lo = buf[i].toInt() and 0xFF
+            val hi = buf[i + 1].toInt()
+            val s = (hi shl 8) or lo
+            val sd = s.toDouble()
+            sumSq += sd * sd
+            i += 2
+        }
+        return kotlin.math.sqrt(sumSq / samples)
+    }
 
     private fun isSensitivePackage(pkg: String): Boolean {
         val low = pkg.lowercase()
@@ -405,6 +430,11 @@ class GliderAgentService : Service() {
             }
             ACTION_TOGGLE_MUTE -> {
                 micMuted = !micMuted
+                if (micMuted) {
+                    geminiClient?.sendAudioStreamEnd()
+                } else {
+                    markActivity()
+                }
                 overlay?.showBubble(if (micMuted) "Mic muted" else "Listening")
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 if (isRunning) nm.notify(NOTIF_ID, buildNotification())
@@ -412,6 +442,7 @@ class GliderAgentService : Service() {
             ACTION_SEND_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT_COMMAND)?.trim().orEmpty()
                 if (text.isNotEmpty()) {
+                    markActivity()
                     val local = OfflineCommandRouter.tryExecute(this, text)
                     if (local != null && local.handled) {
                         overlay?.showBubble(local.summary.take(24))
@@ -543,6 +574,7 @@ class GliderAgentService : Service() {
 
                 override fun onReady(usingModel: String) {
                     if (!isRunning) return
+                    markActivity()
                     Log.d(TAG, "Ready with model=$usingModel")
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIF_ID, buildNotification())
@@ -588,12 +620,16 @@ class GliderAgentService : Service() {
                 override fun onInteractionStatus(status: String) {
                     if (!isRunning) return
                     when {
-                        status.endsWith("IN_PROGRESS") -> overlay?.showBubble("Thinking...")
+                        status.endsWith("IN_PROGRESS") -> {
+                            markActivity()
+                            overlay?.showBubble("Thinking...")
+                        }
                         status.endsWith("IDLE") -> overlay?.showBubble(if (teachingMode) "Teaching Mode" else "Listening")
                     }
                 }
 
                 override fun onAudioChunk(pcm24k: ByteArray) {
+                    markActivity()
                     if (speakReplies) {
                         audioTrack?.write(pcm24k, 0, pcm24k.size)
                     }
@@ -1287,7 +1323,11 @@ class GliderAgentService : Service() {
                     framesSkipped++
                     return@setOnImageAvailableListener
                 }
-                val minGap = if (forceNextFrame) 190L else baseGap
+                val minGap = when {
+                    forceNextFrame -> 190L
+                    idleQuotaSaved -> 5000L
+                    else -> baseGap
+                }
                 if (now - lastFrameMs < minGap) return@setOnImageAvailableListener
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -1405,7 +1445,24 @@ class GliderAgentService : Service() {
             val buffer = ByteArray(960)
             while (isRunning && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(buffer, 0, buffer.size)
-                if (read > 0 && !micMuted) {
+                if (read <= 0) continue
+                if (!micMuted) {
+                    val now = System.currentTimeMillis()
+                    if (pcmRms(buffer, read) >= 520.0) {
+                        markActivity()
+                    } else if (lastActivityMs > 0L && (now - lastActivityMs) >= 120_000L) {
+                        micMuted = true
+                        idleQuotaSaved = true
+                        geminiClient?.sendAudioStreamEnd()
+                        mainHandler.post {
+                            if (isRunning) {
+                                overlay?.showBubble("Idle 2m — mic paused")
+                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                nm.notify(NOTIF_ID, buildNotification())
+                            }
+                        }
+                        continue
+                    }
                     geminiClient?.sendPcmAudio16k(buffer.copyOf(read))
                 }
             }

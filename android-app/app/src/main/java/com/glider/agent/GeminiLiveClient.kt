@@ -605,11 +605,22 @@ class GeminiLiveClient(
             resumeObj.put("handle", handle)
         }
 
+        val vadObj = JSONObject().put(
+            "automaticActivityDetection",
+            JSONObject()
+                .put("disabled", false)
+                .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                .put("prefixPaddingMs", 120)
+                .put("silenceDurationMs", 320)
+        )
+
         return JSONObject().put(
             "setup",
             JSONObject()
                 .put("model", model)
                 .put("generationConfig", genConfig)
+                .put("realtimeInputConfig", vadObj)
                 .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
                 .put("sessionResumption", resumeObj)
                 .put(
@@ -657,6 +668,12 @@ class GeminiLiveClient(
                     .put("data", base64)
             )
         )
+        webSocket?.send(payload.toString())
+    }
+
+    /** Flushes server-side VAD buffer whenever mic streaming is paused for >1s. */
+    fun sendAudioStreamEnd() {
+        val payload = JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true))
         webSocket?.send(payload.toString())
     }
 

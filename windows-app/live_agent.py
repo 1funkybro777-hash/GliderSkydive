@@ -417,6 +417,15 @@ def build_setup_payload(
         "setup": {
             "model": model,
             "generationConfig": gen_config,
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "disabled": False,
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "prefixPaddingMs": 120,
+                    "silenceDurationMs": 320,
+                }
+            },
             "contextWindowCompression": {"slidingWindow": {}},
             "sessionResumption": {"handle": resumption_handle} if resumption_handle else {},
             "systemInstruction": {"parts": [{"text": system_text}]},
@@ -504,6 +513,9 @@ class GliderLiveAgent(QObject):
         self._pending_actions: Dict[int, Dict[str, Any]] = {}
         self._capture_fail_streak = 0
         self._mic_muted = False
+        self._send_audio_stream_end = False
+        self._last_activity_t = time.monotonic()
+        self._idle_quota_saved = False
         self._is_typing_now = False
         self._double_esc = DoubleEscDetector(0.65)
         self._session_start_t = 0.0
@@ -737,10 +749,22 @@ class GliderLiveAgent(QObject):
             return {"status": "sent_ctrl_z"}
         return {"status": "nothing_to_undo"}
 
-    def set_mic_muted(self, muted: bool) -> None:
-        self._mic_muted = bool(muted)
-        self._log("Mic MUTED (saves quota)" if self._mic_muted else "Mic LIVE")
-        self.bubble_changed.emit("Mic muted" if self._mic_muted else "Listening")
+    def set_mic_muted(self, muted: bool, reason: str = "") -> None:
+        new_muted = bool(muted)
+        was_muted = self._mic_muted
+        self._mic_muted = new_muted
+        if new_muted and not was_muted:
+            self._send_audio_stream_end = True
+        elif not new_muted:
+            self._last_activity_t = time.monotonic()
+            self._idle_quota_saved = False
+            self._send_audio_stream_end = False
+        if reason:
+            self._log(reason)
+            self.bubble_changed.emit(reason[:28])
+        else:
+            self._log("Mic MUTED (saves quota)" if self._mic_muted else "Mic LIVE")
+            self.bubble_changed.emit("Mic muted" if self._mic_muted else "Listening")
         self.mic_mute_changed.emit(self._mic_muted)
         self._emit_stats()
 
@@ -776,6 +800,9 @@ class GliderLiveAgent(QObject):
         if self.is_running:
             return
         self._session_start_t = time.monotonic()
+        self._last_activity_t = self._session_start_t
+        self._idle_quota_saved = False
+        self._send_audio_stream_end = False
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_thread, daemon=True)
         self._thread.start()
@@ -796,6 +823,8 @@ class GliderLiveAgent(QObject):
     def send_text(self, text: str) -> None:
         t = text.strip()
         if t and not self._stop_event.is_set():
+            self._last_activity_t = time.monotonic()
+            self._idle_quota_saved = False
             self._record_context(f"User: {t[:90]}")
             self._text_queue.put(t)
             self.bubble_changed.emit(f"Sent: {t[:22]}")
@@ -1131,6 +1160,8 @@ class GliderLiveAgent(QObject):
                 status = sc.get("interactionStatus", "")
                 if status.endswith("IN_PROGRESS"):
                     self._is_idle = False
+                    self._last_activity_t = time.monotonic()
+                    self._idle_quota_saved = False
                     self.bubble_changed.emit("Thinking...")
                 elif status.endswith("IDLE"):
                     self._is_idle = True
@@ -1140,6 +1171,8 @@ class GliderLiveAgent(QObject):
                 for part in (sc.get("modelTurn") or {}).get("parts") or []:
                     b64 = ((part.get("inlineData") or {}).get("data")) or ""
                     if b64 and self.speak_replies:
+                        self._last_activity_t = time.monotonic()
+                        self._idle_quota_saved = False
                         if self._last_prompt_t > 0:
                             self._resp_ms = int((time.monotonic() - self._last_prompt_t) * 1000)
                             self._last_prompt_t = 0.0
@@ -1151,6 +1184,8 @@ class GliderLiveAgent(QObject):
 
             tool_call = msg.get("toolCall")
             if tool_call:
+                self._last_activity_t = time.monotonic()
+                self._idle_quota_saved = False
                 for call in tool_call.get("functionCalls") or []:
                     cid = call.get("id", "")
                     name = call.get("name", "")
@@ -1287,7 +1322,12 @@ class GliderLiveAgent(QObject):
             now = time.monotonic()
             _tier, _w, _q, adaptive_gap = self._quality.current_params(self.actions.screen_w)
             forced = self._force_frame.is_set()
-            min_gap = 0.22 if forced else adaptive_gap
+            if forced:
+                min_gap = 0.22
+            elif self._idle_quota_saved:
+                min_gap = 5.0
+            else:
+                min_gap = adaptive_gap
             if now - last_sent >= min_gap:
                 self._force_frame.clear()
                 last_sent = now
@@ -1320,11 +1360,32 @@ class GliderLiveAgent(QObject):
             with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480, callback=callback):
                 self._log("Microphone stream active (16 kHz, 30ms chunks)")
                 while not self._stop_event.is_set():
+                    if self._send_audio_stream_end:
+                        self._send_audio_stream_end = False
+                        try:
+                            await self._send_json(ws, {"realtimeInput": {"audioStreamEnd": True}})
+                        except Exception:
+                            pass
                     try:
                         chunk = await asyncio.wait_for(pcm_q.get(), timeout=0.2)
                     except asyncio.TimeoutError:
                         continue
                     if self._mic_muted:
+                        continue
+                    samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+                    rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+                    now = time.monotonic()
+                    if rms >= 520.0:
+                        self._last_activity_t = now
+                        self._idle_quota_saved = False
+                    elif self._is_idle and (now - self._last_activity_t) >= 120.0:
+                        self._idle_quota_saved = True
+                        self.set_mic_muted(True, reason="Idle 2m — mic paused to save quota")
+                        self._send_audio_stream_end = False
+                        try:
+                            await self._send_json(ws, {"realtimeInput": {"audioStreamEnd": True}})
+                        except Exception:
+                            pass
                         continue
                     await self._send_json(ws, {
                         "realtimeInput": {
