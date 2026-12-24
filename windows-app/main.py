@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -53,6 +54,7 @@ from key_store import (
     save_custom_api_key,
     save_settings,
 )
+from app_memory import APP_MEMORY
 from live_agent import LOG_PATH, GliderLiveAgent, write_log
 from model_manager import MODEL_MANAGER
 from overlay import GliderDesktopOverlay
@@ -865,12 +867,19 @@ class GliderMainWindow(QMainWindow):
         self._ci_edit.setPlainText(str(self._settings.get("custom_instructions", "")))
         cil.addWidget(self._ci_edit)
         ci_row = QHBoxLayout()
+        ci_row.setSpacing(8)
         save_ci_btn = QPushButton("SAVE INSTRUCTIONS")
         save_ci_btn.setObjectName("actionBtn")
         save_ci_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_ci_btn.clicked.connect(self._save_custom_instructions)
         self._track_shadow(save_ci_btn, 2)
+        app_cards_btn = QPushButton("APP CARDS & RULES")
+        app_cards_btn.setObjectName("ghostBtn")
+        app_cards_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        app_cards_btn.clicked.connect(self._open_app_cards_dialog)
+        self._track_shadow(app_cards_btn, 2)
         ci_row.addWidget(save_ci_btn)
+        ci_row.addWidget(app_cards_btn)
         ci_row.addStretch(1)
         cil.addLayout(ci_row)
         self._track_shadow(ci_card, 3)
@@ -1454,6 +1463,79 @@ class GliderMainWindow(QMainWindow):
         save_settings(self._settings)
         self._clear_error()
         QMessageBox.information(self, "Glider", "Custom instructions saved.")
+
+    def _open_app_cards_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Glider Teaching Memory — App Cards & style.md")
+        dlg.resize(460, 480)
+        dl = QVBoxLayout(dlg)
+        dl.setContentsMargins(14, 14, 14, 14)
+        dl.setSpacing(8)
+
+        lbl_cards = QLabel("LEARNED APP CARDS (one rule per app — injected into Live agent)")
+        lbl_cards.setObjectName("fieldLabel")
+        dl.addWidget(lbl_cards)
+        cards_list = QListWidget()
+        cards_list.setFixedHeight(130)
+
+        def _reload_cards() -> None:
+            cards_list.clear()
+            for k, v in APP_MEMORY.list_cards().items():
+                cards_list.addItem(f"{k}: {v}")
+
+        _reload_cards()
+        dl.addWidget(cards_list)
+
+        add_row = QHBoxLayout()
+        app_in = QLineEdit()
+        app_in.setPlaceholderText("app name (e.g. youtube)")
+        app_in.setFixedWidth(130)
+        rule_in = QLineEdit()
+        rule_in.setPlaceholderText("concise rule or shortcut...")
+        add_btn = QPushButton("SAVE")
+        add_btn.setObjectName("actionBtn")
+        add_btn.clicked.connect(
+            lambda: (APP_MEMORY.save_card(app_in.text(), rule_in.text()), app_in.clear(), rule_in.clear(), _reload_cards())
+        )
+        add_row.addWidget(app_in)
+        add_row.addWidget(rule_in, 1)
+        add_row.addWidget(add_btn)
+        dl.addLayout(add_row)
+
+        lbl_style = QLabel("DRAWING STYLE RULES (style.md)")
+        lbl_style.setObjectName("fieldLabel")
+        dl.addWidget(lbl_style)
+        style_edit = QTextEdit()
+        style_edit.setFixedHeight(105)
+        style_edit.setPlainText(APP_MEMORY.get_style_rules())
+        dl.addWidget(style_edit)
+
+        lbl_notes = QLabel("RECENT NOTETAKER LESSONS (sensitive windows redacted)")
+        lbl_notes.setObjectName("fieldLabel")
+        dl.addWidget(lbl_notes)
+        notes_list = QListWidget()
+        notes_list.setFixedHeight(85)
+        lessons = APP_MEMORY.recent_lessons("", 8)
+        if not lessons:
+            notes_list.addItem("No recorded lessons yet.")
+        else:
+            for item in reversed(lessons):
+                tag = "OK" if item.get("ok") else "FIX"
+                notes_list.addItem(f"[{item.get('t')}] {tag} · {item.get('app')}: {item.get('lesson')}")
+        dl.addWidget(notes_list)
+
+        btn_row = QHBoxLayout()
+        save_style = QPushButton("SAVE STYLE.MD")
+        save_style.setObjectName("actionBtn")
+        save_style.clicked.connect(lambda: (APP_MEMORY.save_style_rules(style_edit.toPlainText()), dlg.accept()))
+        close_btn = QPushButton("CLOSE")
+        close_btn.setObjectName("ghostBtn")
+        close_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(save_style)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        dl.addLayout(btn_row)
+        dlg.exec()
 
     def _toggle_key_visibility(self, checked: bool) -> None:
         self._key_input.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)

@@ -431,6 +431,7 @@ class GliderAgentService : Service() {
             }
             ACTION_START -> {
                 ModelManager.ensureLoaded(this)
+                AppMemoryStore.ensureLoaded(this)
                 micMuted = false
                 speakReplies = intent.getBooleanExtra(EXTRA_SPEAK_REPLIES, true)
                 shareScreenImages = intent.getBooleanExtra(EXTRA_SHARE_SCREEN, true)
@@ -782,6 +783,14 @@ class GliderAgentService : Service() {
                 }
                 overlay?.showBubble("Verifying...")
                 val (verified, observed, err) = client.verifyScreen(frame, expectation)
+                AppMemoryStore.recordLesson(
+                    this,
+                    activePkg.ifEmpty { "android" },
+                    "verify_action",
+                    verified,
+                    "${expectation.take(48)} -> ${observed.take(68)}",
+                    sensitive = false,
+                )
                 return response
                     .put("status", if (verified) "verified" else "not_verified")
                     .put("verified", verified)
@@ -793,6 +802,26 @@ class GliderAgentService : Service() {
                 val act = args.optString("action", "").lowercase().trim()
                 val value = args.optString("value", "")
                 val out = when (act) {
+                    "app_cards" -> {
+                        val obj = JSONObject()
+                        AppMemoryStore.listCards(this).forEach { (k, v) -> obj.put(k, v) }
+                        JSONObject().put("status", "ok").put("cards", obj)
+                    }
+                    "recent_lessons" -> {
+                        val arr = org.json.JSONArray()
+                        AppMemoryStore.recentLessons(this, 8).forEach { arr.put(it) }
+                        JSONObject().put("status", "ok").put("lessons", arr)
+                    }
+                    "remember_rule" -> {
+                        val idx = value.indexOf(':')
+                        if (idx <= 0) JSONObject().put("error", "use format 'app:concise rule'")
+                        else {
+                            val ak = value.substring(0, idx).trim()
+                            val rv = value.substring(idx + 1).trim()
+                            val ok = AppMemoryStore.saveCard(this, ak, rv)
+                            JSONObject().put("status", if (ok) "saved" else "invalid_rule").put("app", ak.lowercase())
+                        }
+                    }
                     "history" -> {
                         val (connMs, respMs) = geminiClient?.lastMetrics() ?: (0L to 0L)
                         val pendingCount = getTaskHistory().count { it.status == "pending" }
@@ -978,17 +1007,48 @@ class GliderAgentService : Service() {
                 }
                 "draw_touch" -> {
                     val sigBefore = lastFrameSig?.copyOf()
+                    val beforeJpeg = latestJpegBytes
                     handleDrawTouch(acc, args, response)
                     forceNextFrame = true
-                    try { Thread.sleep(260L) } catch (_: InterruptedException) {}
+                    try { Thread.sleep(280L) } catch (_: InterruptedException) {}
                     sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
+                    val afterJpeg = latestJpegBytes
+                    if (beforeJpeg != null && afterJpeg != null) {
+                        val diffPct = GeminiPlannerClient.captureDiffPercent(beforeJpeg, afterJpeg)
+                        response.put("diffPct", diffPct)
+                        if (diffPct >= 0.8) response.put("screenChanged", true)
+                    }
+                    if (!sensitive && args.optBoolean("critique", true) && afterJpeg != null) {
+                        val subj = args.optString("shape", "").trim().ifEmpty { "vector SVG artwork" }
+                        sketchClient?.critiqueDrawing(afterJpeg, subj)?.let { cr ->
+                            response.put("looksGood", cr.looksGood)
+                                .put("critiqueScore", cr.score)
+                                .put("critique", cr.critique)
+                                .put("fixHint", cr.fixHint)
+                            AppMemoryStore.recordLesson(
+                                this,
+                                activePkg.ifEmpty { "android" },
+                                "draw_critique",
+                                cr.looksGood,
+                                "${subj.take(36)} (${cr.score}/10): ${cr.critique.take(60)}",
+                                sensitive = false,
+                            )
+                        }
+                    }
                 }
                 "draw_text" -> {
                     val sigBefore = lastFrameSig?.copyOf()
+                    val beforeJpeg = latestJpegBytes
                     handleDrawText(acc, args, response)
                     forceNextFrame = true
-                    try { Thread.sleep(260L) } catch (_: InterruptedException) {}
+                    try { Thread.sleep(280L) } catch (_: InterruptedException) {}
                     sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
+                    val afterJpeg = latestJpegBytes
+                    if (beforeJpeg != null && afterJpeg != null) {
+                        val diffPct = GeminiPlannerClient.captureDiffPercent(beforeJpeg, afterJpeg)
+                        response.put("diffPct", diffPct)
+                        if (diffPct >= 0.8) response.put("screenChanged", true)
+                    }
                 }
                 else -> response.put("error", "unknown_tool:$name")
             }
@@ -1028,7 +1088,40 @@ class GliderAgentService : Service() {
 
     private fun handleDrawTouch(acc: GliderAccessibilityService, args: JSONObject, response: JSONObject) {
         val rawShape = args.optString("shape", "").trim()
+        val rawSvg = args.optString("svg", "").trim()
         val rawPoints = parsePoints(args.optJSONArray("points"))
+
+        if (rawSvg.isNotEmpty()) {
+            val cx = normToPxX(args.optDouble("x", 500.0))
+            val cy = normToPxY(args.optDouble("y", 500.0))
+            val minDim = minOf(screenW, screenH).toFloat()
+            val r = (args.optDouble("radius", 280.0).coerceIn(40.0, 460.0) / 1000.0 * minDim).toFloat()
+            val parsed = SvgDrawingHelper.svgToStrokes(rawSvg, 500f, 500f, 400f, 400f)
+            if (parsed.error != null || parsed.strokes.isEmpty()) {
+                response.put("error", "invalid_svg:${parsed.error ?: "empty"}")
+                return
+            }
+            val mappedStrokes = parsed.strokes.map { st ->
+                st.map { pt ->
+                    android.graphics.PointF(
+                        (cx + ((pt.x - 500f) / 400f) * r).coerceIn(8f, screenW - 8f),
+                        (cy + ((pt.y - 500f) / 400f) * r).coerceIn(8f, screenH - 8f),
+                    )
+                }
+            }
+            overlay?.showBubble("Drawing SVG...")
+            val totalDur = (mappedStrokes.size * 240L).coerceIn(1000L, 6500L)
+            val done = acc.drawMultiStroke(mappedStrokes, totalDur, gapMs = 55L) { px, py ->
+                overlay?.moveCursor(px.toInt(), py.toInt(), "Drawing...")
+            }
+            response.put("status", "drawn").put("source", "sanitized_svg").put("strokesCompleted", done)
+            if (parsed.removedItems.isNotEmpty()) {
+                val arr = org.json.JSONArray()
+                parsed.removedItems.take(8).forEach { arr.put(it) }
+                response.put("svgSanitizedRemoved", arr)
+            }
+            return
+        }
 
         if (rawShape.isEmpty() && rawPoints.size >= 2) {
             val smoothed = GliderDrawingPlugin.smoothStroke(rawPoints, samplesPerSeg = 3)

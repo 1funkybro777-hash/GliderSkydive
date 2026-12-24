@@ -462,9 +462,11 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "draw_touch",
-                    "Real smooth finger drawing inside Paint/Sketch/Story/Doodle apps (auto-smoothed!). Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports ANY custom description via smoothed AI vector sketch.",
+                    "Real smooth finger drawing inside Paint/Sketch/Story/Doodle apps (auto-smoothed + post-draw critique!). Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports sanitized vector SVG (`svg='<svg>...</svg>'`) or ANY custom description via AI vector sketch.",
                     mapOf(
                         "shape" to prop("STRING", "Shape template or ANY custom drawing description (e.g. 'sports bike', 'robot', 'castle', 'elephant')"),
+                        "svg" to prop("STRING", "Optional clean static SVG XML (<=1 MiB, sanitized: no scripts/URLs/styles)"),
+                        "critique" to prop("BOOLEAN", "Run post-draw visual self-critique check (default true)"),
                         "x" to prop("NUMBER", "Center X 0-1000 (default 500)"),
                         "y" to prop("NUMBER", "Center Y 0-1000 (default 500)"),
                         "radius" to prop("NUMBER", "Radius 0-1000 (default 240)"),
@@ -491,7 +493,7 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "tap_target",
-                    "HIGH-ACCURACY CLICK (preferred for buttons/icons/settings/video controls). Tries instant Android Accessibility label match first, then fast single-pass vision grounding for unlabeled icons (e.g. YouTube gear, Quality, 1080p).",
+                    "HIGH-ACCURACY CLICK (preferred for buttons/icons/settings/video controls). Tries instant Android Accessibility label match first, then native-res vision grounding + Iterative Narrowing zoom for unlabeled icons (e.g. YouTube gear, Quality, 1080p).",
                     mapOf(
                         "description" to prop("STRING", "Visible text or visual description of button/icon to tap"),
                         "confirmed" to prop("BOOLEAN", "Set true ONLY after user confirms on a sensitive screen")
@@ -530,10 +532,10 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "system_control",
-                    "Fast built-in Android plugin hub: volume_up, volume_down, volume_mute, volume_set (value=0..100), media_play_pause, media_next, media_prev, flashlight_on, flashlight_off, clipboard_get, clipboard_set (value=text), wifi_settings, bluetooth_settings, display_settings, calc (value=math expr), status (battery/RAM), history (task history with completed/failed/pending & timestamps), undo (undo last volume/torch/clipboard change or navigate back), list_plugins.",
+                    "Fast built-in Android plugin hub: volume_up, volume_down, volume_mute, volume_set (value=0..100), media_play_pause, media_next, media_prev, flashlight_on, flashlight_off, clipboard_get, clipboard_set (value=text), wifi_settings, bluetooth_settings, display_settings, calc (value=math expr), status (battery/RAM), app_cards (learned app rules), remember_rule (value='app:concise rule'), recent_lessons (Notetaker memory), history (task history), undo (undo last volume/torch/clipboard change or navigate back), list_plugins.",
                     mapOf(
                         "action" to prop("STRING", "Plugin action name"),
-                        "value" to prop("STRING", "Optional value for volume_set, clipboard_set, calc"),
+                        "value" to prop("STRING", "Optional value for volume_set, clipboard_set, calc, remember_rule"),
                         "confirmed" to prop("BOOLEAN", "Set true ONLY after user confirms opening system settings")
                     ),
                     listOf("action"),
@@ -546,9 +548,9 @@ class GeminiLiveClient(
         } else {
             " FULL AUTONOMOUS MODE (Skydive-style, fast & accurate):\n" +
                 "- NEVER stop after just opening an app! Keep calling tools until the ENTIRE user request is visibly finished!\n" +
-                "- ACTION VERIFICATION: After every important action (e.g. changing YouTube quality to 1080p, typing text, or drawing), call verify_action(expectation='...') or inspect screenChanged, then honestly report success or failure!\n" +
+                "- ACTION VERIFICATION: After every important action (e.g. changing YouTube quality to 1080p, typing text, or drawing), call verify_action(expectation='...') or inspect screenChanged / diffPct / critiqueScore, then honestly report success or failure!\n" +
                 "- For YouTube videos: call open_url('https://www.youtube.com/results?search_query=...') directly, then tap the first real video result from 'screen' (or tap_target).\n" +
-                "- For unlabeled icons (YouTube Settings gear, Quality, 1080p, player buttons), ALWAYS call tap_target(description='...') instead of guessing coordinates.\n" +
+                "- For unlabeled icons (YouTube Settings gear, Quality, 1080p, player buttons), ALWAYS call tap_target(description='...') instead of guessing coordinates — it runs Iterative Narrowing crop-and-zoom.\n" +
                 "- Every action tool already returns the updated 'screen' UI tree! Use exact @(x,y) coordinates or tap_text immediately.\n" +
                 "- If tap_text says not_found, call tap_target or scroll('down')."
         }
@@ -567,15 +569,17 @@ class GeminiLiveClient(
             else -> " Pace: BALANCED."
         }
 
+        val memoryBlock = "\n" + AppMemoryStore.buildPromptContext()
+
         val customBlock = customInstructions.trim().takeIf { it.isNotEmpty() }?.let {
             " User custom instructions: $it"
         } ?: ""
 
         val systemText =
-            "You are Glider, a fast lightweight autonomous Android AI agent with live screen vision and full OS control. " +
+            "You are Glider, a fast autonomous Android AI agent with adaptive 1080p live screen vision and full OS control. " +
                 "Respond naturally in the user's language (Hindi or English), keeping spoken phrases short (2-6 words) while acting continuously. " +
-                "For ANY drawing in Paint/Sketch/Story apps (circles, hearts, houses, cars, cats, scenery, robots, bikes, etc.), call draw_touch with the name/description — NEVER manually guess polygon points." +
-                teachingBlock + securityBlock + speedBlock + customBlock
+                "For ANY drawing/logo in Paint/Sketch/Story apps, call draw_touch(shape='...') or draw_touch(svg='<svg>...</svg>') — NEVER manually guess polygon points. If critique says looksGood=false, follow fixHint once." +
+                teachingBlock + securityBlock + speedBlock + memoryBlock + customBlock
 
         val genConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))

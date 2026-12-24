@@ -207,6 +207,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ModelManager.ensureLoaded(this)
+        AppMemoryStore.ensureLoaded(this)
         applyPalette()
         currentSlot = prefs.getString("active_slot", "home")?.takeIf { it in slots } ?: "home"
 
@@ -700,15 +701,19 @@ class MainActivity : AppCompatActivity() {
             background = flatBox(cInputBg, cBorder, 2)
         }
         ciCard.addView(customInput, spacedParams(dp(8)))
-        ciCard.addView(makeActionButton("SAVE INSTRUCTIONS", true) {
+        val ciBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        ciBtns.addView(makeActionButton("SAVE INSTRUCTIONS", true) {
             prefs.edit().putString("custom_instructions", customInput.text.toString().trim()).apply()
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.hideSoftInputFromWindow(customInput.windowToken, 0)
             Toast.makeText(this@MainActivity, "Instructions saved", Toast.LENGTH_SHORT).show()
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(10) })
+        })
+        ciBtns.addView(makeActionButton("APP CARDS", false) { showAppCardsDialog() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) })
+        ciCard.addView(ciBtns, spacedParams(dp(10)))
         wrap.addView(ciCard, spacedParams(dp(14)))
 
         // Privacy Stamp
@@ -1550,6 +1555,119 @@ class MainActivity : AppCompatActivity() {
                 updateModelUI()
             }
             .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAppCardsDialog() {
+        val scroll = ScrollView(this)
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(10))
+        }
+        val cardsView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = flatBox(Color.parseColor("#F4EFE6"), Color.parseColor("#111111"), 2)
+        }
+        fun reloadCardsText() {
+            val sb = StringBuilder()
+            AppMemoryStore.listCards(this).forEach { (k, v) ->
+                sb.append("• ").append(k.uppercase()).append(": ").append(v).append('\n')
+            }
+            cardsView.text = sb.toString().trim().ifEmpty { "No App Cards yet." }
+        }
+        reloadCardsText()
+        wrap.addView(TextView(this).apply {
+            text = "LEARNED APP CARDS"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        wrap.addView(cardsView)
+
+        val appInput = EditText(this).apply {
+            hint = "app name (e.g. youtube)"
+            isSingleLine = true
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = flatBox(Color.WHITE, Color.parseColor("#111111"), 2)
+        }
+        val ruleInput = EditText(this).apply {
+            hint = "concise shortcut or rule..."
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = flatBox(Color.WHITE, Color.parseColor("#111111"), 2)
+        }
+        wrap.addView(appInput, spacedParams(dp(8)))
+        wrap.addView(ruleInput, spacedParams(dp(6)))
+        wrap.addView(TextView(this).apply {
+            text = "SAVE APP CARD"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = flatBox(cRed, Color.parseColor("#111111"), 2)
+            setOnClickListener {
+                val ok = AppMemoryStore.saveCard(this@MainActivity, appInput.text.toString(), ruleInput.text.toString())
+                if (ok) {
+                    appInput.text.clear()
+                    ruleInput.text.clear()
+                    reloadCardsText()
+                    Toast.makeText(this@MainActivity, "App Card saved", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, spacedParams(dp(6)))
+
+        wrap.addView(TextView(this).apply {
+            text = "DRAWING STYLE RULES (style.md)"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        val styleInput = EditText(this).apply {
+            setText(AppMemoryStore.getStyleRules(this@MainActivity))
+            setTextColor(Color.parseColor("#111111"))
+            textSize = 11f
+            minLines = 3
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = flatBox(Color.WHITE, Color.parseColor("#111111"), 2)
+        }
+        wrap.addView(styleInput)
+
+        val notes = AppMemoryStore.recentLessons(this, 6)
+        wrap.addView(TextView(this).apply {
+            text = "RECENT NOTETAKER LESSONS"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        wrap.addView(TextView(this).apply {
+            text = if (notes.isEmpty()) "No lessons recorded yet." else notes.asReversed().joinToString("\n") { n ->
+                val tag = if (n.optBoolean("ok", false)) "OK" else "FIX"
+                "[${n.optString("t")}] $tag · ${n.optString("app")}: ${n.optString("lesson")}"
+            }
+            textSize = 10f
+            setTextColor(Color.parseColor("#4F4A42"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = flatBox(Color.parseColor("#F4EFE6"), Color.parseColor("#111111"), 2)
+        })
+
+        scroll.addView(wrap)
+        AlertDialog.Builder(this)
+            .setTitle("Teaching Memory & App Cards")
+            .setView(scroll)
+            .setPositiveButton("Save style.md") { _, _ ->
+                AppMemoryStore.saveStyleRules(this, styleInput.text.toString())
+                Toast.makeText(this, "Drawing style rules saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
             .show()
     }
 

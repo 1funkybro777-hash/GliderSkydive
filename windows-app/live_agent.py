@@ -36,12 +36,14 @@ from desktop_actions import (
     is_kill_hotkey_pressed,
     is_mute_hotkey_pressed,
 )
+from app_memory import APP_MEMORY
 from key_store import _config_dir
 from model_manager import MODEL_MANAGER, full_model_name, normalize_model_id
 from plugins import drawing_plugin, list_plugins, load_user_plugins, system_plugin, uia_plugin
 from shape_math import generate_strokes
 from sketch_planner import generate_complex_strokes
-from vision_grounder import detect_canvas_bounds, locate_target, verify_screen
+from svg_tools import compare_images_diff, svg_to_strokes
+from vision_grounder import critique_drawing, detect_canvas_bounds, locate_target, verify_screen
 
 PRIMARY_MODEL = "models/gemini-4-live"
 FALLBACK_MODEL = "models/gemini-live-1"
@@ -289,9 +291,11 @@ def build_setup_payload(
         ),
         _fn(
             "draw_mouse",
-            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Auto-detects blank canvas bounds & smooths all curves! Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports ANY custom description via smoothed AI vector sketch.",
+            "Real smooth mouse drawing inside MS Paint / Whiteboard / Excalidraw / browser canvas. Auto-detects blank canvas bounds, smooths curves, and runs a post-draw view_canvas critique! Templates: circle, oval, square, triangle, star, heart, spiral, wave, smiley, sun, flower, house, tree, car, cat, fish, stickman, rocket, scenery, butterfly, umbrella, cloud, moon, checkmark, cross, arrow, bicycle, clock, crown, cake, laptop, phone, airplane, boat, robot, lightning, music_note, cup, globe, key, gift, trophy, gem, dog, bird, leaf, mandala, spirograph, flowchart. Also supports sanitized vector SVG (`svg='<svg>...</svg>'`) or ANY custom description via AI vector sketch.",
             {
                 "shape": _prop("STRING", "Template name or custom drawing description"),
+                "svg": _prop("STRING", "Optional clean static SVG XML (<=1 MiB, sanitized: no scripts/URLs/styles)"),
+                "critique": _prop("BOOLEAN", "Run post-draw visual self-critique check (default true)"),
                 "x": _prop("NUMBER", "Optional center X 0-1000 (omit to auto-center inside detected canvas)"),
                 "y": _prop("NUMBER", "Optional center Y 0-1000 (omit to auto-center inside detected canvas)"),
                 "radius": _prop("NUMBER", "Optional radius 0-1000"),
@@ -344,10 +348,10 @@ def build_setup_payload(
         ),
         _fn(
             "system_control",
-            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (UIA controls), history (recent task history with completed/failed/pending & timestamps), undo (undo last file move/glob/sort_by_type batch or Ctrl+Z), list_plugins.",
+            "Fast built-in Windows plugin hub: volume_set (value=0..100), volume_up, volume_down, volume_mute, brightness_set (value=5..100), media_play_pause, media_next, media_prev, media_stop, clipboard_get, clipboard_set (value=text), calc (value=math expr), snap_left, snap_right, maximize, minimize, status (CPU/RAM/battery), read_ui (pruned indexed UIA controls), read_ui_dom (browser DocumentControl DOM controls), app_cards (learned app rules), remember_rule (value='app:concise rule'), recent_lessons (Notetaker memory), history (recent task history), undo (undo last file move/sort batch or Ctrl+Z), list_plugins.",
             {
                 "action": _prop("STRING", "Plugin action name"),
-                "value": _prop("STRING", "Optional value for volume_set, brightness_set, clipboard_set, calc"),
+                "value": _prop("STRING", "Optional value for volume_set, brightness_set, clipboard_set, calc, remember_rule"),
             },
             ["action"],
             enable_thinking,
@@ -362,14 +366,15 @@ def build_setup_payload(
     else:
         mode_block = (
             " FULL AUTONOMOUS MODE (Skydive-style, PINPOINT ACCURACY):\n"
-            "- NEVER guess raw click(x,y) coordinates for buttons, icons, menu items, videos, or text fields! ALWAYS call click_target(description='...') — it uses full native-res vision grounding + 3x zoom crop.\n"
-            "- If click_target/type_text/draw_mouse returns screenChanged=false, double-check the live screen and retry cleanly.\n"
-            "- ACTION VERIFICATION: After every important action (e.g. changing YouTube quality to 1080p, typing important text, drawing on a canvas, or moving files), call verify_action(expectation='...') or check the returned 'verified' field, then honestly report success or failure!\n"
+            "- NEVER guess raw click(x,y) coordinates for buttons, icons, menu items, videos, or text fields! ALWAYS call click_target(description='...') — it tries pruned UIA first, then native-res vision grounding + Iterative Narrowing zoom.\n"
+            "- In browsers (Chrome/Edge), call system_control('read_ui_dom') for dense forms/pages before falling back to vision.\n"
+            "- If click_target/type_text/draw_mouse returns screenChanged=false or low diffPct, double-check the live screen and retry cleanly.\n"
+            "- ACTION VERIFICATION: After every important action (e.g. changing YouTube quality to 1080p, typing important text, drawing on a canvas, or moving files), call verify_action(expectation='...') or check the returned 'verified' / 'critiqueScore' field, then honestly report success or failure!\n"
             "- For organizing/moving PDFs or files in Desktop/Downloads/Documents, ALWAYS call file_action (faster, verified on disk, & batch-undoable).\n"
             "- NEVER stop after just opening an app! Keep chaining tools until the ENTIRE user request is visibly finished.\n"
             "- For YouTube video resolution/quality: (1) if player controls are hidden, move_mouse to center of video first; (2) click_target('YouTube video player Settings gear icon at bottom right'); (3) click_target('Quality menu item'); (4) click_target('1080p' or highest available resolution); (5) verify_action('YouTube video quality is 1080p').\n"
             "- For YouTube search: call open_url('https://www.youtube.com/results?search_query=...') directly, then call click_target('first matching video title or thumbnail').\n"
-            "- For drawings in Paint/Whiteboard: ALWAYS call draw_mouse(shape='...') without guessing points or coordinates — Glider automatically finds the blank canvas bounds and draws cleanly inside it.\n"
+            "- For drawings/logos in Paint/Whiteboard: ALWAYS call draw_mouse(shape='...') or draw_mouse(svg='<svg>...</svg>') without guessing coordinates — Glider auto-detects canvas bounds, sanitizes SVG, draws cleanly, and critiques the canvas! If critique says looksGood=false, follow fixHint once.\n"
             "- For Windows app uninstall, call open_app('installed apps')."
         )
 
@@ -387,6 +392,7 @@ def build_setup_payload(
         )
 
     pace = {"fast": "FAST", "deliberate": "DELIBERATE"}.get(speed_mode.lower(), "BALANCED")
+    memory_block = "\n" + APP_MEMORY.build_prompt_context()
     custom_block = f" User custom instructions: {custom_instructions.strip()}" if custom_instructions.strip() else ""
 
     system_text = (
@@ -395,6 +401,7 @@ def build_setup_payload(
         + mode_block
         + security_block
         + f" Pace: {pace}."
+        + memory_block
         + custom_block
     )
 
@@ -623,7 +630,7 @@ class GliderLiveAgent(QObject):
     def _confirmation_reason(self, name: str, args: Dict[str, Any], sensitive: bool) -> Optional[str]:
         if not self.confirm_sensitive:
             return None
-        if sensitive and name in ("click_target", "click", "double_click", "type_text", "hotkey"):
+        if sensitive and name in ("click_target", "click", "double_click", "drag", "type_text", "hotkey"):
             return f"Sensitive window action ({name})"
         if name == "file_action":
             act = str(args.get("action", "")).strip().lower()
@@ -1389,6 +1396,13 @@ class GliderLiveAgent(QObject):
                 self.bubble_changed.emit("Verifying...")
                 img = self.actions.capture_image()
                 ok, observed, engine = verify_screen(self.api_key, img, expectation)
+                APP_MEMORY.record_lesson(
+                    self.actions.get_active_window_title(),
+                    "verify_action",
+                    ok,
+                    f"{expectation[:50]} -> {observed[:70]}",
+                    sensitive=False,
+                )
                 self._log(f"VERIFY ({'OK' if ok else 'FAIL'}): {expectation[:50]} -> {observed[:80]}")
                 return {
                     "status": "verified" if ok else "not_verified",
@@ -1402,6 +1416,16 @@ class GliderLiveAgent(QObject):
                 val = str(args.get("value", "")).strip()
                 if act == "list_plugins":
                     return {"status": "ok", "plugins": list_plugins()}
+                if act == "app_cards":
+                    return {"status": "ok", "cards": APP_MEMORY.list_cards()}
+                if act == "recent_lessons":
+                    return {"status": "ok", "lessons": APP_MEMORY.recent_lessons(self.actions.get_active_window_title(), 8)}
+                if act == "remember_rule":
+                    if ":" not in val:
+                        return {"error": "use format 'app:concise rule'"}
+                    app_k, rule_v = val.split(":", 1)
+                    saved = APP_MEMORY.save_card(app_k, rule_v)
+                    return {"status": "saved" if saved else "invalid_rule", "app": app_k.strip().lower()}
                 if act == "history":
                     entries = self.get_history()
                     return {
@@ -1429,8 +1453,11 @@ class GliderLiveAgent(QObject):
                     self.bubble_changed.emit("Undo (Ctrl+Z)")
                     return {"status": "sent_ctrl_z"}
                 if act == "read_ui":
-                    items = uia_plugin.read_ui_tree(40)
+                    items = uia_plugin.read_ui_tree(45, use_dom=False)
                     return {"status": "ok", "uiaAvailable": uia_plugin.is_available(), "controls": items}
+                if act == "read_ui_dom":
+                    items = uia_plugin.read_ui_tree(50, use_dom=True)
+                    return {"status": "ok", "mode": "dom", "uiaAvailable": uia_plugin.is_available(), "controls": items}
                 res = system_plugin.handle_action(act, val)
                 if "error" in res:
                     for up in load_user_plugins():
@@ -1573,7 +1600,34 @@ class GliderLiveAgent(QObject):
             time.sleep(0.14)
             after_img = self.actions.capture_image()
             diff = compute_frame_diff(before_img, after_img)
-            return {"screenChanged": diff >= 0.45, "diffScore": round(diff, 2)}
+            diff_pct, _ = compare_images_diff(before_img, after_img)
+            return {
+                "screenChanged": diff >= 0.45 or diff_pct >= 0.8,
+                "diffScore": round(diff, 2),
+                "diffPct": diff_pct,
+            }
+        except Exception:
+            return {}
+
+    def _run_draw_critique(self, subject: str, want_critique: bool) -> Dict[str, Any]:
+        if not want_critique or not subject or self.actions.is_sensitive_window():
+            return {}
+        try:
+            after_img = self.actions.capture_image()
+            looks_good, score, critique, fix_hint = critique_drawing(self.api_key, after_img, subject)
+            APP_MEMORY.record_lesson(
+                self.actions.get_active_window_title(),
+                "draw_critique",
+                looks_good,
+                f"{subject[:36]} ({score}/10): {critique[:60]}",
+                sensitive=False,
+            )
+            return {
+                "looksGood": looks_good,
+                "critiqueScore": score,
+                "critique": critique,
+                "fixHint": fix_hint,
+            }
         except Exception:
             return {}
 
@@ -1581,6 +1635,7 @@ class GliderLiveAgent(QObject):
         text = str(args.get("text", "")).strip()
         if not text:
             return {"error": "empty_text"}
+        want_critique = bool(args.get("critique", True))
         before_img = None
         try:
             before_img = self.actions.capture_image()
@@ -1613,17 +1668,21 @@ class GliderLiveAgent(QObject):
         self._force_frame.set()
         res: Dict[str, Any] = {"status": "written", "text": text, "strokesCompleted": done}
         res.update(self._visual_diff_fields(before_img))
+        if res.get("screenChanged", True):
+            res.update(self._run_draw_critique(f"text '{text}'", want_critique))
         return res
 
     def _handle_draw_mouse(self, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_shape = str(args.get("shape", "")).strip()
+        raw_svg = str(args.get("svg", "")).strip()
         raw_pts = args.get("points") or []
+        want_critique = bool(args.get("critique", True))
         before_img = None
         try:
             before_img = self.actions.capture_image()
         except Exception:
             pass
-        if not raw_shape and isinstance(raw_pts, list) and len(raw_pts) >= 2:
+        if not raw_shape and not raw_svg and isinstance(raw_pts, list) and len(raw_pts) >= 2:
             pts = [self.actions.norm_to_px(float(p["x"]), float(p["y"])) for p in raw_pts if isinstance(p, dict) and "x" in p and "y" in p]
             done = self.actions.draw_strokes([drawing_plugin.smooth_stroke(pts, 3)], is_cancelled=self._stop_event.is_set)
             out_p: Dict[str, Any] = {"status": "drawn_path", "strokes": done}
@@ -1653,11 +1712,27 @@ class GliderLiveAgent(QObject):
             cx, cy = self.actions.norm_to_px(nx, ny)
             r = max(24.0, (max(20.0, min(460.0, rad)) / 1000.0) * min(self.actions.screen_w, self.actions.screen_h))
 
-        self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
-        if drawing_plugin.has_extra(raw_shape):
+        removed_svg: List[str] = []
+        if raw_svg:
+            self.bubble_changed.emit("Drawing SVG...")
+            try:
+                norm_strokes, removed_svg = svg_to_strokes(raw_svg, cx=500.0, cy=500.0, rx=420.0, ry=420.0)
+            except ValueError as exc:
+                return {"error": f"invalid_svg:{exc}"}
+            if not norm_strokes:
+                return {"error": "empty_svg_strokes"}
+            # Map normalized SVG strokes cleanly into detected canvas box around (cx, cy)
+            strokes = [
+                [(cx + ((px - 500.0) / 420.0) * r, cy + ((py - 500.0) / 420.0) * r) for (px, py) in st]
+                for st in norm_strokes
+            ]
+            source = "sanitized_svg"
+        elif drawing_plugin.has_extra(raw_shape):
+            self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
             strokes = drawing_plugin.generate_extra(raw_shape, cx, cy, r, r)
             source = f"plugin:{raw_shape}"
         else:
+            self.bubble_changed.emit(f"Drawing {raw_shape[:18]}")
             built_in = self.actions.draw_built_in_or_check(raw_shape, nx, ny, rad)
             if built_in:
                 strokes = built_in
@@ -1683,8 +1758,17 @@ class GliderLiveAgent(QObject):
             is_cancelled=self._stop_event.is_set,
         )
         self._force_frame.set()
-        res: Dict[str, Any] = {"status": "drawn", "source": source, "strokesCompleted": done, "canvasFound": bounds is not None}
+        res: Dict[str, Any] = {
+            "status": "drawn",
+            "source": source,
+            "strokesCompleted": done,
+            "canvasFound": bounds is not None,
+        }
+        if removed_svg:
+            res["svgSanitizedRemoved"] = removed_svg[:8]
         res.update(self._visual_diff_fields(before_img))
+        subject = raw_shape or "vector SVG artwork"
+        res.update(self._run_draw_critique(subject, want_critique))
         return res
 
     def _handle_draw_overlay(self, args: Dict[str, Any]) -> bool:

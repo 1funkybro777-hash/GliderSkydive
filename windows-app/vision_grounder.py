@@ -113,6 +113,41 @@ def _call_grounding_json(
     return None, last_err
 
 
+def to_device_coords(
+    pred_x: float,
+    pred_y: float,
+    scale: float,
+    pad_left: float = 0.0,
+    pad_top: float = 0.0,
+    max_w: Optional[int] = None,
+    max_h: Optional[int] = None,
+) -> Tuple[int, int]:
+    """
+    Maps coordinates predicted on a scaled/letterboxed image back into original
+    device pixel coordinates (top-left pad uses pad_left=0, pad_top=0; center
+    letterbox subtracts padding offsets before dividing by scale).
+    """
+    safe_scale = max(1e-6, float(scale))
+    dx = round((float(pred_x) - float(pad_left)) / safe_scale)
+    dy = round((float(pred_y) - float(pad_top)) / safe_scale)
+    if max_w is not None and max_h is not None:
+        dx = max(0, min(dx, int(max_w) - 1))
+        dy = max(0, min(dy, int(max_h) - 1))
+    return int(dx), int(dy)
+
+
+def _frame_sig(img: Image.Image) -> bytes:
+    """Fast 64-byte grayscale luminance signature for memoizing canvas bounds."""
+    try:
+        small = img.convert("L").resize((8, 8), Image.Resampling.BILINEAR)
+        return bytes(small.getdata())
+    except Exception:
+        return b""
+
+
+_CANVAS_CACHE: Tuple[bytes, float, Tuple[int, int, int, int]] = (b"", 0.0, (0, 0, 0, 0))
+
+
 def _extract_box(parsed: dict) -> Optional[Tuple[float, float, float, float]]:
     if parsed.get("found") is False:
         return None
@@ -132,19 +167,23 @@ def locate_target(
     api_key: str,
     full_img: Image.Image,
     description: str,
+    max_iterations: int = 3,
+    crop_ratio: float = 0.55,
 ) -> Tuple[Optional[int], Optional[int], str, Optional[str]]:
     """
     Finds the exact physical pixel center (px, py) of a described UI target
-    using 2-pass native-res vision grounding + automatic zoom crop for small icons.
+    using native-res grounding + zero-retraining Iterative Narrowing crop-and-zoom
+    for small/crowded icons (up to 61% relative ScreenSpot gain per PDF guide).
     Returns (px, py, label, error).
     """
     desc = description.strip()
     if not desc:
         return None, None, "", "empty_target_description"
 
-    w, h = full_img.size
+    orig_w, orig_h = full_img.size
     prompt_p1 = (
         f"Find the EXACT interactive UI element matching: \"{desc}\".\n"
+        f"Original device size: {orig_w}x{orig_h}.\n"
         "Return STRICT JSON ONLY:\n"
         '{"found": true, "label": "short name", "box_2d": [ymin, xmin, ymax, xmax]}\n'
         "where box_2d uses normalized 0..1000 coordinates (top=0, bottom=1000, left=0, right=1000) "
@@ -153,7 +192,7 @@ def locate_target(
     )
 
     b64_p1 = _img_to_jpeg_b64(full_img, max_width=1280, quality=84)
-    parsed, info = _call_grounding_json(api_key, b64_p1, prompt_p1)
+    parsed, info = _call_grounding_json(api_key, b64_p1, prompt_p1, timeout=8.5)
     if parsed is None:
         return None, None, "", info
 
@@ -164,63 +203,101 @@ def locate_target(
     y1, x1, y2, x2 = box
     label = str(parsed.get("label") or desc)[:40]
 
-    left = (x1 / 1000.0) * w
-    top = (y1 / 1000.0) * h
-    right = (x2 / 1000.0) * w
-    bottom = (y2 / 1000.0) * h
+    left = (x1 / 1000.0) * orig_w
+    top = (y1 / 1000.0) * orig_h
+    right = (x2 / 1000.0) * orig_w
+    bottom = (y2 / 1000.0) * orig_h
     bw = right - left
     bh = bottom - top
 
     cx = (left + right) * 0.5
     cy = (top + bottom) * 0.5
 
-    # Pass 2: Zoom-crop refinement ONLY for truly microscopic icons (<48x34 px) so normal
-    # buttons, menu rows, and video thumbnails finish in one fast sub-second call.
-    if bw < 48 or bh < 34:
-        pad_x = max(140.0, bw * 2.5)
-        pad_y = max(100.0, bh * 2.5)
-        c_left = max(0, int(cx - pad_x))
-        c_top = max(0, int(cy - pad_y))
-        c_right = min(w, int(cx + pad_x))
-        c_bottom = min(h, int(cy + pad_y))
-        if (c_right - c_left) >= 60 and (c_bottom - c_top) >= 60:
-            crop = full_img.crop((c_left, c_top, c_right, c_bottom))
-            if crop.width < 800:
-                scale = min(2.0, 800.0 / float(crop.width))
-                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.Resampling.LANCZOS)
-            prompt_p2 = (
-                f"This is a zoomed-in crop of the screen around: \"{desc}\".\n"
-                "Find the EXACT tight bounding box of that clickable control/icon/row.\n"
-                'Return STRICT JSON ONLY: {"found": true, "label": "short name", "box_2d": [ymin, xmin, ymax, xmax]} '
-                "(0..1000 normalized to THIS cropped image)."
-            )
-            b64_p2 = _img_to_jpeg_b64(crop, max_width=960, quality=88)
-            parsed2, _ = _call_grounding_json(api_key, b64_p2, prompt_p2, timeout=6.0)
-            if parsed2 is not None:
-                box2 = _extract_box(parsed2)
-                if box2 is not None:
-                    ry1, rx1, ry2, rx2 = box2
-                    cw = c_right - c_left
-                    ch = c_bottom - c_top
-                    cx = c_left + ((rx1 + rx2) * 0.5 / 1000.0) * cw
-                    cy = c_top + ((ry1 + ry2) * 0.5 / 1000.0) * ch
-                    label = str(parsed2.get("label") or label)[:40]
+    # Iterative Narrowing (zero retraining):
+    # - Large buttons/thumbnails (>96x64 px): 1 fast pass is already razor-sharp.
+    # - Medium/small toolbar icons (<96x64 px): 1 zoom refinement round.
+    # - Microscopic icons (<44x32 px): up to 2 progressive zoom rounds.
+    extra_rounds = 0
+    if bw < 44 or bh < 32:
+        extra_rounds = max(0, min(2, int(max_iterations) - 1))
+    elif bw < 96 or bh < 64:
+        extra_rounds = max(0, min(1, int(max_iterations) - 1))
 
-    px = max(0, min(w - 1, int(round(cx))))
-    py = max(0, min(h - 1, int(round(cy))))
+    win_w = max(240.0, bw * 5.2)
+    win_h = max(180.0, bh * 5.2)
+
+    for step in range(extra_rounds):
+        c_left = max(0, int(round(cx - win_w * 0.5)))
+        c_top = max(0, int(round(cy - win_h * 0.5)))
+        c_right = min(orig_w, int(round(c_left + win_w)))
+        c_bottom = min(orig_h, int(round(c_top + win_h)))
+        c_left = max(0, c_right - int(min(orig_w, max(64.0, win_w))))
+        c_top = max(0, c_bottom - int(min(orig_h, max(64.0, win_h))))
+        cw = c_right - c_left
+        ch = c_bottom - c_top
+        if cw < 64 or ch < 64:
+            break
+
+        crop = full_img.crop((c_left, c_top, c_right, c_bottom))
+        upscale = 1.0
+        if crop.width < 760:
+            upscale = min(2.2, 760.0 / float(crop.width))
+            crop = crop.resize(
+                (int(round(crop.width * upscale)), int(round(crop.height * upscale))),
+                Image.Resampling.LANCZOS,
+            )
+
+        prompt_zoom = (
+            f"Zoom refinement pass {step + 2} around: \"{desc}\".\n"
+            "Return the EXACT tight bounding box of that clickable control/icon/row in THIS cropped view.\n"
+            'STRICT JSON ONLY: {"found": true, "label": "short name", "box_2d": [ymin, xmin, ymax, xmax]} '
+            "(0..1000 normalized to THIS crop)."
+        )
+        b64_z = _img_to_jpeg_b64(crop, max_width=920, quality=88)
+        parsed_z, _ = _call_grounding_json(api_key, b64_z, prompt_zoom, timeout=5.5)
+        if parsed_z is None:
+            break
+        box_z = _extract_box(parsed_z)
+        if box_z is None:
+            break
+
+        ry1, rx1, ry2, rx2 = box_z
+        pred_x = ((rx1 + rx2) * 0.5 / 1000.0) * cw * upscale
+        pred_y = ((ry1 + ry2) * 0.5 / 1000.0) * ch * upscale
+        local_x, local_y = to_device_coords(pred_x, pred_y, scale=upscale, pad_left=0.0, pad_top=0.0, max_w=cw, max_h=ch)
+        cx = c_left + local_x
+        cy = c_top + local_y
+        label = str(parsed_z.get("label") or label)[:40]
+
+        win_w = max(96.0, cw * crop_ratio)
+        win_h = max(72.0, ch * crop_ratio)
+
+    px = max(0, min(orig_w - 1, int(round(cx))))
+    py = max(0, min(orig_h - 1, int(round(cy))))
     return px, py, label, None
 
 
 def detect_canvas_bounds(
     api_key: str,
     full_img: Image.Image,
+    cache_ttl_s: float = 12.0,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     Detects the usable blank drawing canvas rectangle (left, top, right, bottom)
     inside MS Paint, Whiteboard, Excalidraw, or browser sketch apps so strokes
-    never spill onto toolbars or taskbars.
+    never spill onto toolbars or taskbars. Memoized briefly by luminance signature.
     """
+    import time
+
+    global _CANVAS_CACHE
     w, h = full_img.size
+    sig = _frame_sig(full_img)
+    now = time.monotonic()
+    if sig and _CANVAS_CACHE[0] == sig and (now - _CANVAS_CACHE[1]) < cache_ttl_s:
+        cl, ct, cr, cb = _CANVAS_CACHE[2]
+        if (cr - cl) >= 160 and (cb - ct) >= 140:
+            return cl, ct, cr, cb
+
     prompt = (
         "Locate the blank white/light drawing canvas area (EXCLUDING ribbons, toolbars, "
         "sidebars, title bar, and Windows taskbar) where mouse strokes should be drawn.\n"
@@ -228,7 +305,7 @@ def detect_canvas_bounds(
         "(0..1000 normalized). If no drawing canvas is visible, return {\"found\": false, \"box_2d\": []}."
     )
     b64 = _img_to_jpeg_b64(full_img, max_width=1280, quality=80)
-    parsed, _ = _call_grounding_json(api_key, b64, prompt, timeout=10.0)
+    parsed, _ = _call_grounding_json(api_key, b64, prompt, timeout=8.5)
     if parsed is None:
         return None
     box = _extract_box(parsed)
@@ -241,7 +318,10 @@ def detect_canvas_bounds(
     bottom = int((y2 / 1000.0) * h)
     if (right - left) < 160 or (bottom - top) < 140:
         return None
-    return left, top, right, bottom
+    bounds = (left, top, right, bottom)
+    if sig:
+        _CANVAS_CACHE = (sig, now, bounds)
+    return bounds
 
 
 def verify_screen(
@@ -250,10 +330,8 @@ def verify_screen(
     expectation: str,
 ) -> Tuple[bool, str, str]:
     """
-    Fast single-pass visual action verification (thinkingBudget=0).
-    Checks whether the current screen visibly matches [expectation]
-    (e.g. 'YouTube quality is set to 1080p', 'Hello typed in Notepad',
-    'house drawing visible on canvas').
+    Fast single-pass visual action verification.
+    Checks whether the current screen visibly matches [expectation].
     Returns (verified, observed_summary, model_or_error).
     """
     exp = (expectation or "").strip()
@@ -270,7 +348,7 @@ def verify_screen(
         '{"verified": true, "observed": "short factual description of what is actually shown"}'
     )
     b64 = _img_to_jpeg_b64(full_img, max_width=1024, quality=80)
-    parsed, info = _call_grounding_json(api_key, b64, prompt, timeout=7.0)
+    parsed, info = _call_grounding_json(api_key, b64, prompt, timeout=6.5)
     if parsed is None:
         return False, f"verification_unavailable ({info})", info
     verified = bool(parsed.get("verified") is True)
@@ -279,3 +357,35 @@ def verify_screen(
         observed = "verified" if verified else "expected state not visible"
     return verified, observed, info
 
+
+def critique_drawing(
+    api_key: str,
+    full_img: Image.Image,
+    subject: str,
+) -> Tuple[bool, int, str, str]:
+    """
+    Post-draw `view_canvas` self-critique guardrail (modeled on gogoymh/drawing-mcp
+    and VBMartino/svgloop). Returns (looks_good, score_0_10, critique, fix_hint).
+    """
+    subj = (subject or "").strip()
+    if not subj or not (api_key or "").strip():
+        return False, 0, "critique_skipped", ""
+
+    prompt = (
+        f"Inspect the drawn artwork/text on the canvas for target: \"{subj}\".\n"
+        "Evaluate clarity, stroke continuity, alignment, and whether it spilled onto toolbars.\n"
+        "Return STRICT JSON ONLY:\n"
+        '{"looksGood": true, "score": 8, "critique": "concise factual assessment", "fixHint": "specific next fix or empty"}'
+    )
+    b64 = _img_to_jpeg_b64(full_img, max_width=1024, quality=82)
+    parsed, info = _call_grounding_json(api_key, b64, prompt, timeout=6.0)
+    if parsed is None:
+        return False, 0, f"critique_unavailable ({info})", ""
+    looks_good = bool(parsed.get("looksGood") is True)
+    try:
+        score = max(0, min(10, int(parsed.get("score", 0))))
+    except (TypeError, ValueError):
+        score = 7 if looks_good else 4
+    critique = str(parsed.get("critique") or "").strip()[:140]
+    fix_hint = str(parsed.get("fixHint") or "").strip()[:120]
+    return looks_good, score, critique, fix_hint
