@@ -45,8 +45,48 @@ jobs:
           Set-Content -Path "_build_config.py" -Value "GEMINI_API_KEY = $jsonKey" -Encoding utf8
 
       - name: Smoke-test Win32 structs, models, SVG, memory, plugins & verification
+        shell: pwsh
         run: |
-          python -c "import ctypes, tempfile, pathlib, app_memory, desktop_actions as da, key_store, live_agent, model_manager, overlay, plugins, shape_math, sketch_planner, svg_tools, vision_grounder; assert ctypes.sizeof(da._INPUT) == 40; assert ctypes.sizeof(da._MOUSEINPUT) == 32; assert ctypes.sizeof(da._KEYBDINPUT) == 24; p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', '', True); assert 'thinkingConfig' not in p['setup']['generationConfig']; names = {d['name'] for d in p['setup']['tools'][0]['functionDeclarations']}; assert all(d['behavior'] == 'BLOCKING' for d in p['setup']['tools'][0]['functionDeclarations']); assert {'click_target', 'restyle_drawings', 'file_action', 'draw_text', 'system_control', 'verify_action'}.issubset(names); assert callable(vision_grounder.verify_screen) and callable(vision_grounder.critique_drawing); assert vision_grounder.to_device_coords(120, 80, 2.0, 20, 10, 500, 500) == (50, 35); cleaned, rem = svg_tools.clean_svg('<svg viewBox=\"0 0 100 100\"><script>alert(1)</script><rect x=\"10\" y=\"10\" width=\"50\" height=\"50\" onclick=\"x()\"/></svg>'); assert 'script' not in cleaned.lower() and 'onclick' not in cleaned.lower() and len(rem) >= 2; sts, _ = svg_tools.svg_to_strokes(cleaned); assert len(sts) == 1; mem = app_memory.AppMemoryStore(pathlib.Path(tempfile.mkdtemp())); assert mem.save_card('demo', 'tap ok') and 'demo' in mem.list_cards(); assert model_manager.classify_error(401, 'API_KEY_INVALID')[0] == 'fatal'; assert model_manager.classify_error(429, 'RESOURCE_EXHAUSTED')[0] == 'quota'; assert model_manager.rest_thinking_config('gemini-helium') == {'thinkingLevel': 'minimal'}; assert model_manager.rest_thinking_config('gemini-4-hydrogen') == {'thinkingLevel': 'low'}; assert model_manager.MODEL_MANAGER.set_primary('live', 'gemini-helium')[0] is False; a = da.DesktopActions(); td = pathlib.Path(tempfile.mkdtemp()); (td / 'a.pdf').write_text('x'); (td / 'b.pdf').write_text('y'); (td / 'c.png').write_text('z'); r = a.file_action('sort_by_type', str(td)); assert r['verified'] and r['totalMoved'] == 3 and a.undo_stack_count() == 1; u = a.undo_last_file_move(); assert u['status'] == 'undone_move' and u['restoredCount'] == 3 and (td / 'a.pdf').exists() and not (td / 'PDFs').exists(); assert vision_grounder.GROUNDING_MODELS[0] == 'gemini-helium'; assert sketch_planner.MODELS[0] == 'gemini-helium'; assert plugins.uia_plugin.is_available(); print('Windows smoke test OK:', live_agent.PRIMARY_MODEL, vision_grounder.GROUNDING_MODELS[0], len(names), 'tools | plugins:', plugins.active_plugins_summary())"
+          @'
+          import ctypes, tempfile, pathlib
+          import app_memory, desktop_actions as da, key_store, live_agent, model_manager
+          import overlay, plugins, shape_math, sketch_planner, svg_tools, vision_grounder
+
+          assert ctypes.sizeof(da._INPUT) == 40
+          assert ctypes.sizeof(da._MOUSEINPUT) == 32
+          assert ctypes.sizeof(da._KEYBDINPUT) == 24
+          p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', '', True)
+          assert 'thinkingConfig' not in p['setup']['generationConfig']
+          names = {d['name'] for d in p['setup']['tools'][0]['functionDeclarations']}
+          assert all(d['behavior'] == 'BLOCKING' for d in p['setup']['tools'][0]['functionDeclarations'])
+          assert {'click_target', 'restyle_drawings', 'file_action', 'draw_text', 'system_control', 'verify_action'}.issubset(names)
+          assert callable(vision_grounder.verify_screen) and callable(vision_grounder.critique_drawing)
+          assert vision_grounder.to_device_coords(120, 80, 2.0, 20, 10, 500, 500) == (50, 35)
+          cleaned, rem = svg_tools.clean_svg('<svg viewBox="0 0 100 100"><script>alert(1)</script><rect x="10" y="10" width="50" height="50" onclick="x()"/></svg>')
+          assert 'script' not in cleaned.lower() and 'onclick' not in cleaned.lower() and len(rem) >= 2
+          sts, _ = svg_tools.svg_to_strokes(cleaned)
+          assert len(sts) == 1
+          mem = app_memory.AppMemoryStore(pathlib.Path(tempfile.mkdtemp()))
+          assert mem.save_card('demo', 'tap ok') and 'demo' in mem.list_cards()
+          assert model_manager.classify_error(401, 'API_KEY_INVALID')[0] == 'fatal'
+          assert model_manager.classify_error(429, 'RESOURCE_EXHAUSTED')[0] == 'quota'
+          assert model_manager.rest_thinking_config('gemini-helium') == {'thinkingLevel': 'minimal'}
+          assert model_manager.rest_thinking_config('gemini-4-hydrogen') == {'thinkingLevel': 'low'}
+          assert model_manager.MODEL_MANAGER.set_primary('live', 'gemini-helium')[0] is False
+          a = da.DesktopActions()
+          td = pathlib.Path(tempfile.mkdtemp())
+          (td / 'a.pdf').write_text('x')
+          (td / 'b.pdf').write_text('y')
+          (td / 'c.png').write_text('z')
+          r = a.file_action('sort_by_type', str(td))
+          assert r['verified'] and r['totalMoved'] == 3 and a.undo_stack_count() == 1
+          u = a.undo_last_file_move()
+          assert u['status'] == 'undone_move' and u['restoredCount'] == 3 and (td / 'a.pdf').exists() and not (td / 'PDFs').exists()
+          assert vision_grounder.GROUNDING_MODELS[0] == 'gemini-helium'
+          assert sketch_planner.MODELS[0] == 'gemini-helium'
+          assert plugins.uia_plugin.is_available()
+          print('Windows smoke test OK:', live_agent.PRIMARY_MODEL, vision_grounder.GROUNDING_MODELS[0], len(names), 'tools | plugins:', plugins.active_plugins_summary())
+          '@ | python -
 
       - name: Build Glider.exe with PyInstaller
         run: |
