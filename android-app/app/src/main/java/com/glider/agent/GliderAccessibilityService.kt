@@ -18,13 +18,14 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-control Android AccessibilityService powering Glider across ANY installed app:
- * - Touch gestures: tap, double-tap, long-press, swipe/drag, scroll
- * - Smooth Bezier touch drawing + exact parametric shapes (circle, oval, heart, star, smiley, sun, flower, etc.)
- * - Smart UI understanding: dumps visible interactive elements with 0-1000 coordinates
- * - Direct text/clipboard control and click-by-label
+ * - Synchronous gesture confirmation for tap, double-tap, long-press, swipe/drag, scroll
+ * - Smooth Bezier touch drawing + exact parametric shapes via [GliderShapeMath]
+ * - Multi-window UI tree reading & click-by-text (covers system dialogs, popups, pickers)
+ * - Smart text input with ACTION_SET_TEXT + clipboard ACTION_PASTE fallback
  * - System navigation: Home, Back, Recents, Notifications, Quick Settings
  * - App & web control: launch apps, list apps, open URLs, open App Info, launch uninstall prompt
  */
@@ -85,28 +86,76 @@ class GliderAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /** Returns all interactive window roots (dialogs, popups, active app) with active window first. */
+    private fun allRoots(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        val active = rootInActiveWindow
+        if (active != null) result.add(active)
+        try {
+            val allWindows = windows
+            if (allWindows != null) {
+                for (w in allWindows) {
+                    val r = w.root ?: continue
+                    if (r.packageName?.toString() == packageName) continue
+                    if (result.none { it == r }) result.add(r)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    /** Dispatches a gesture and waits briefly for completion so tool responses reflect reality. */
+    private fun dispatchAndWait(gesture: GestureDescription, waitTimeoutMs: Long = 1200L): Boolean {
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    ok.set(false)
+                    latch.countDown()
+                }
+            },
+            null
+        )
+        if (!dispatched) return false
+        return try {
+            latch.await(waitTimeoutMs, TimeUnit.MILLISECONDS)
+            ok.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
     /** Injects a real single touch tap at pixel coordinates (x, y). */
-    fun tap(x: Float, y: Float, onDone: (() -> Unit)? = null) {
+    fun tap(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0, 75)
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), 900L)
     }
 
     /** Injects a real double-tap gesture (e.g., like a post or zoom). */
-    fun doubleTap(x: Float, y: Float, onDone: (() -> Unit)? = null) {
+    fun doubleTap(x: Float, y: Float): Boolean {
         val p1 = Path().apply { moveTo(x, y) }
         val p2 = Path().apply { moveTo(x, y) }
         val s1 = GestureDescription.StrokeDescription(p1, 0, 55)
         val s2 = GestureDescription.StrokeDescription(p2, 110, 55)
         val gesture = GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
-        dispatchSimpleGesture(gesture, onDone)
+        return dispatchAndWait(gesture, 1100L)
     }
 
     /** Injects a real long-press gesture at pixel coordinates (x, y). */
-    fun longPress(x: Float, y: Float, durationMs: Long = 700, onDone: (() -> Unit)? = null) {
+    fun longPress(x: Float, y: Float, durationMs: Long = 700): Boolean {
+        val clamped = durationMs.coerceIn(400, 3000)
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(400, 3000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        val stroke = GestureDescription.StrokeDescription(path, 0, clamped)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), clamped + 800L)
     }
 
     /** Injects a real swipe/drag gesture from (x1, y1) to (x2, y2). */
@@ -115,15 +164,15 @@ class GliderAccessibilityService : AccessibilityService() {
         y1: Float,
         x2: Float,
         y2: Float,
-        durationMs: Long = 420,
-        onDone: (() -> Unit)? = null,
-    ) {
+        durationMs: Long = 400,
+    ): Boolean {
+        val clamped = durationMs.coerceIn(100, 3000)
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100, 3000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        val stroke = GestureDescription.StrokeDescription(path, 0, clamped)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), clamped + 900L)
     }
 
     private fun buildSmoothPath(points: List<PointF>): Path {
@@ -144,31 +193,20 @@ class GliderAccessibilityService : AccessibilityService() {
         return path
     }
 
-    /**
-     * Draws a smooth continuous Bezier touch stroke along [points] (pixel coordinates).
-     * Works inside Paint/Sketch apps, Instagram Story drawing, WhatsApp Doodle, etc.
-     */
-    fun drawGesture(
-        points: List<Pair<Float, Float>>,
-        durationMs: Long = 950,
-        onDone: (() -> Unit)? = null,
-    ): Boolean {
+    /** Draws a smooth continuous Bezier touch stroke along [points] (pixel coordinates). */
+    fun drawGesture(points: List<Pair<Float, Float>>, durationMs: Long = 950): Boolean {
         if (points.size < 2) return false
+        val clamped = durationMs.coerceIn(180, 5000)
         val path = buildSmoothPath(points.map { PointF(it.first, it.second) })
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(180, 5000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
-        return true
+        val stroke = GestureDescription.StrokeDescription(path, 0, clamped)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), clamped + 1200L)
     }
 
-    /**
-     * Draws multiple sequential strokes, lifting the virtual finger between each stroke
-     * (essential for multi-part drawings like smiley faces, suns, flowers, crosses, and arrows).
-     * Runs synchronously on the calling background worker thread.
-     */
+    /** Draws multiple sequential strokes, lifting the virtual finger cleanly between strokes. */
     fun drawMultiStroke(
         strokes: List<List<PointF>>,
-        totalDurationMs: Long = 1600,
-        gapMs: Long = 90,
+        totalDurationMs: Long = 1400,
+        gapMs: Long = 80,
         onProgress: ((Float, Float) -> Unit)? = null,
     ): Int {
         val valid = strokes.filter { it.size >= 2 }
@@ -181,27 +219,8 @@ class GliderAccessibilityService : AccessibilityService() {
             onProgress?.invoke(lastPt.x, lastPt.y)
             val path = buildSmoothPath(strokePts)
             val stroke = GestureDescription.StrokeDescription(path, 0, perStroke)
-            val latch = CountDownLatch(1)
-            val dispatched = dispatchGesture(
-                GestureDescription.Builder().addStroke(stroke).build(),
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        completed++
-                        latch.countDown()
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        latch.countDown()
-                    }
-                },
-                null
-            )
-            if (dispatched) {
-                try {
-                    latch.await(perStroke + 1200L, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    break
-                }
+            if (dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), perStroke + 1200L)) {
+                completed++
             }
             if (valid.size > 1) {
                 try { Thread.sleep(gapMs) } catch (_: InterruptedException) { break }
@@ -210,10 +229,7 @@ class GliderAccessibilityService : AccessibilityService() {
         return completed
     }
 
-    /**
-     * Draws a mathematically accurate geometric or expressive shape with real touch input
-     * inside Paint/Sketch/Story/Doodle apps using [GliderShapeMath].
-     */
+    /** Draws a mathematically exact smooth shape with real touch input via [GliderShapeMath]. */
     fun drawTouchShape(
         shapeName: String,
         cx: Float,
@@ -224,55 +240,72 @@ class GliderAccessibilityService : AccessibilityService() {
         onProgress: ((Float, Float) -> Unit)? = null,
     ): Int {
         val strokes = GliderShapeMath.generateStrokes(shapeName, cx, cy, radiusX, radiusY)
-        return drawMultiStroke(strokes, durationMs, gapMs = 90L, onProgress = onProgress)
+        return drawMultiStroke(strokes, durationMs, gapMs = 80L, onProgress = onProgress)
     }
 
     /** Convenience scroll helper in a cardinal direction. */
-    fun scroll(direction: String, screenW: Int, screenH: Int) {
+    fun scroll(direction: String, screenW: Int, screenH: Int): Boolean {
         val cx = screenW * 0.5f
         val cy = screenH * 0.5f
-        when (direction.lowercase().trim()) {
-            "down" -> swipeDrag(cx, screenH * 0.78f, cx, screenH * 0.24f, 420)
-            "up" -> swipeDrag(cx, screenH * 0.24f, cx, screenH * 0.78f, 420)
-            "left" -> swipeDrag(screenW * 0.82f, cy, screenW * 0.18f, cy, 380)
-            "right" -> swipeDrag(screenW * 0.18f, cy, screenW * 0.82f, cy, 380)
-            else -> swipeDrag(cx, screenH * 0.78f, cx, screenH * 0.24f, 420)
+        return when (direction.lowercase().trim()) {
+            "down" -> swipeDrag(cx, screenH * 0.78f, cx, screenH * 0.24f, 360)
+            "up" -> swipeDrag(cx, screenH * 0.24f, cx, screenH * 0.78f, 360)
+            "left" -> swipeDrag(screenW * 0.82f, cy, screenW * 0.18f, cy, 340)
+            "right" -> swipeDrag(screenW * 0.18f, cy, screenW * 0.82f, cy, 340)
+            else -> swipeDrag(cx, screenH * 0.78f, cx, screenH * 0.24f, 360)
         }
     }
 
-    private fun dispatchSimpleGesture(gesture: GestureDescription, onDone: (() -> Unit)?) {
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                onDone?.invoke()
-            }
-
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                onDone?.invoke()
-            }
-        }, null)
-    }
-
     /**
-     * Types text into the currently focused editable field, or falls back to
-     * the first visible editable node on screen. Optionally triggers IME enter/submit.
+     * Types text into the focused or first visible editable field.
+     * Falls back to clipboard ACTION_PASTE when an app rejects ACTION_SET_TEXT.
      */
     fun typeText(text: String, submit: Boolean = false): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-            ?: findFirstEditable(root)
-            ?: return false
+        val roots = allRoots()
+        if (roots.isEmpty()) return false
+        var target: AccessibilityNodeInfo? = null
+        for (r in roots) {
+            target = r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                ?: findFirstEditable(r)
+            if (target != null) break
+        }
+        if (target == null) return false
 
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok && text.isNotEmpty() && setClipboard(text)) {
+            ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
         if (ok && submit) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             }
         }
         return ok
+    }
+
+    /**
+     * Compound input action (like droid-agent's type_into):
+     * optionally clicks [targetQuery] first to focus the field, waits briefly,
+     * enters [text] (with clipboard paste fallback), and optionally submits.
+     */
+    fun typeInto(text: String, targetQuery: String = "", submit: Boolean = false): String {
+        if (targetQuery.isNotBlank()) {
+            val clickRes = clickByText(targetQuery)
+            if (clickRes == "not_found" || clickRes == "no_active_window") {
+                return "target_not_found:$targetQuery"
+            }
+            try { Thread.sleep(280L) } catch (_: InterruptedException) {}
+        }
+        val ok = typeText(text, submit)
+        return if (ok) {
+            if (submit) "typed_and_submitted" else "typed"
+        } else {
+            "no_editable_field"
+        }
     }
 
     /** Clears text from the currently focused or first editable input field. */
@@ -299,20 +332,28 @@ class GliderAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Returns the package name of the currently active window for fast settle polling. */
+    fun getCurrentPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
     /**
-     * Finds the first visible node matching [query] in its text or contentDescription,
-     * clicks it via Accessibility (or clickable ancestor), and falls back to tapping
-     * its bounding-box center if needed.
+     * Searches across ALL interactive windows (active app + system dialogs/popups)
+     * and clicks the best ranked visible node matching [query]:
+     *   exact clickable > exact visible > shortest partial clickable > shortest partial visible.
+     * Ignores empty/zero-size nodes so clicks never hit invisible containers.
      */
     fun clickByText(query: String): String {
         val needle = query.lowercase().trim()
         if (needle.isEmpty()) return "empty_query"
-        val root = rootInActiveWindow ?: return "no_active_window"
+        val roots = allRoots()
+        if (roots.isEmpty()) return "no_active_window"
 
-        val exactMatches = mutableListOf<AccessibilityNodeInfo>()
-        val partialMatches = mutableListOf<AccessibilityNodeInfo>()
-        collectTextMatches(root, needle, exactMatches, partialMatches)
-        val match = exactMatches.firstOrNull() ?: partialMatches.firstOrNull() ?: return "not_found"
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        val rect = Rect()
+        for (r in roots) {
+            collectTextMatches(r, needle, candidates, rect)
+        }
+        if (candidates.isEmpty()) return "not_found"
+        val match = candidates.sortedBy { it.second }.first().first
 
         var clickable: AccessibilityNodeInfo? = match
         while (clickable != null && !clickable.isClickable) {
@@ -322,11 +363,10 @@ class GliderAccessibilityService : AccessibilityService() {
             return "clicked:${match.text ?: match.contentDescription ?: query}"
         }
 
-        val rect = Rect()
         match.getBoundsInScreen(rect)
         if (!rect.isEmpty) {
-            tap(rect.exactCenterX(), rect.exactCenterY())
-            return "tapped:${match.text ?: match.contentDescription ?: query}"
+            val tapped = tap(rect.exactCenterX(), rect.exactCenterY())
+            return if (tapped) "tapped:${match.text ?: match.contentDescription ?: query}" else "tap_failed"
         }
         return "not_clickable"
     }
@@ -334,93 +374,97 @@ class GliderAccessibilityService : AccessibilityService() {
     private fun collectTextMatches(
         node: AccessibilityNodeInfo?,
         needle: String,
-        exact: MutableList<AccessibilityNodeInfo>,
-        partial: MutableList<AccessibilityNodeInfo>,
+        out: MutableList<Pair<AccessibilityNodeInfo, Int>>,
+        tmpRect: Rect,
     ) {
         if (node == null || !node.isVisibleToUser) return
         val t = node.text?.toString()?.lowercase()?.trim().orEmpty()
         val d = node.contentDescription?.toString()?.lowercase()?.trim().orEmpty()
-        if (t == needle || d == needle) {
-            exact.add(node)
-        } else if (t.contains(needle) || d.contains(needle)) {
-            partial.add(node)
+        val exact = (t == needle || d == needle)
+        val partial = !exact && (t.contains(needle) || d.contains(needle))
+        if (exact || partial) {
+            node.getBoundsInScreen(tmpRect)
+            if (!tmpRect.isEmpty && tmpRect.width() > 2 && tmpRect.height() > 2) {
+                val len = minOf(
+                    if (t.isNotEmpty()) t.length else 999,
+                    if (d.isNotEmpty()) d.length else 999
+                )
+                val baseScore = when {
+                    exact && node.isClickable -> 0
+                    exact -> 100
+                    node.isClickable -> 200
+                    else -> 400
+                }
+                out.add(node to (baseScore + len.coerceAtMost(95)))
+            }
         }
         for (i in 0 until node.childCount) {
-            collectTextMatches(node.getChild(i), needle, exact, partial)
+            collectTextMatches(node.getChild(i), needle, out, tmpRect)
         }
     }
 
     /**
-     * Returns a compact summary of visible interactive/labeled UI elements on screen
-     * with normalized 0-1000 coordinates so Gemini can click/type with high accuracy.
+     * Scans ALL interactive windows (active app + system dialogs/pickers/uninstall prompts)
+     * and returns visible labeled/interactive elements with exact 0-1000 normalized coordinates.
      */
-    fun getScreenTree(screenW: Int, screenH: Int, maxNodes: Int = 75): String {
-        val root = rootInActiveWindow ?: return "no_active_window"
+    fun getScreenTree(screenW: Int, screenH: Int, maxNodes: Int = 85): String {
+        val roots = allRoots()
+        if (roots.isEmpty()) return "no_active_window"
         val sb = StringBuilder()
-        val pkg = root.packageName?.toString().orEmpty()
-        sb.append("app=").append(pkg).append('\n')
         var count = 0
         val rect = Rect()
 
-        fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || count >= maxNodes || !node.isVisibleToUser) return
-            val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            val interesting = node.isClickable || node.isEditable || node.isCheckable || label != null
-            if (interesting) {
-                node.getBoundsInScreen(rect)
-                if (!rect.isEmpty && screenW > 0 && screenH > 0) {
-                    val nx = ((rect.exactCenterX() / screenW) * 1000).toInt().coerceIn(0, 1000)
-                    val ny = ((rect.exactCenterY() / screenH) * 1000).toInt().coerceIn(0, 1000)
-                    val flags = buildString {
-                        if (node.isClickable) append('C')
-                        if (node.isEditable) append('E')
-                        if (node.isScrollable) append('S')
-                        if (node.isCheckable) append(if (node.isChecked) "[x]" else "[ ]")
-                    }
-                    val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
-                    val safeLabel = (label ?: viewId).replace('\n', ' ').take(48)
-                    if (safeLabel.isNotEmpty() || flags.isNotEmpty()) {
-                        sb.append('[').append(flags).append("] ")
-                            .append('"').append(safeLabel).append("\" @(")
-                            .append(nx).append(',').append(ny).append(')')
-                        if (viewId.isNotEmpty() && viewId != safeLabel) {
-                            sb.append(" id=").append(viewId.take(28))
+        for (root in roots) {
+            if (count >= maxNodes) break
+            val pkg = root.packageName?.toString().orEmpty()
+            sb.append("window=").append(pkg).append('\n')
+
+            fun walk(node: AccessibilityNodeInfo?) {
+                if (node == null || count >= maxNodes || !node.isVisibleToUser) return
+                val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                val interesting = node.isClickable || node.isEditable || node.isCheckable || label != null
+                if (interesting) {
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && screenW > 0 && screenH > 0) {
+                        val nx = ((rect.exactCenterX() / screenW) * 1000).toInt().coerceIn(0, 1000)
+                        val ny = ((rect.exactCenterY() / screenH) * 1000).toInt().coerceIn(0, 1000)
+                        val flags = buildString {
+                            if (node.isClickable) append('C')
+                            if (node.isEditable) append('E')
+                            if (node.isScrollable) append('S')
+                            if (node.isCheckable) append(if (node.isChecked) "[x]" else "[ ]")
                         }
-                        sb.append('\n')
-                        count++
+                        val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+                        val safeLabel = (label ?: viewId).replace('\n', ' ').take(48)
+                        if (safeLabel.isNotEmpty() || flags.isNotEmpty()) {
+                            sb.append('[').append(flags).append("] ")
+                                .append('"').append(safeLabel).append("\" @(")
+                                .append(nx).append(',').append(ny).append(')')
+                            if (viewId.isNotEmpty() && viewId != safeLabel) {
+                                sb.append(" id=").append(viewId.take(28))
+                            }
+                            sb.append('\n')
+                            count++
+                        }
                     }
                 }
+                for (i in 0 until node.childCount) {
+                    walk(node.getChild(i))
+                }
             }
-            for (i in 0 until node.childCount) {
-                walk(node.getChild(i))
-            }
-        }
 
-        walk(root)
+            walk(root)
+        }
         return sb.toString().trim()
     }
 
-    fun pressHome() {
-        performGlobalAction(GLOBAL_ACTION_HOME)
-    }
-
-    fun pressBack() {
-        performGlobalAction(GLOBAL_ACTION_BACK)
-    }
-
-    fun openRecents() {
-        performGlobalAction(GLOBAL_ACTION_RECENTS)
-    }
-
-    fun openNotifications() {
-        performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-    }
-
-    fun openQuickSettings() {
-        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-    }
+    fun pressHome() = performGlobalAction(GLOBAL_ACTION_HOME)
+    fun pressBack() = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun openRecents() = performGlobalAction(GLOBAL_ACTION_RECENTS)
+    fun openNotifications() = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    fun openQuickSettings() = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
 
     /** Opens a URL or deep link in the default browser or matching app. */
     fun openUrl(rawUrl: String): Boolean {
@@ -461,7 +505,6 @@ class GliderAccessibilityService : AccessibilityService() {
             if (pm.getLaunchIntentForPackage(pkg) != null) return pkg
         }
 
-        // Direct package check
         try {
             pm.getPackageInfo(appNameOrPackage.trim(), 0)
             return appNameOrPackage.trim()
@@ -498,7 +541,6 @@ class GliderAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Fallback for Camera on non-Pixel phones
         if (normalized == "camera") {
             val camIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -511,7 +553,7 @@ class GliderAccessibilityService : AccessibilityService() {
         return false
     }
 
-    /** Opens Android's App Info settings screen for an app (clear cache, storage, permissions, force stop). */
+    /** Opens Android's App Info settings screen for an app. */
     fun openAppInfo(appNameOrPackage: String): Boolean {
         val pkg = resolvePackageName(appNameOrPackage) ?: return false
         return try {
@@ -528,10 +570,7 @@ class GliderAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Launches Android's official uninstall confirmation dialog for another installed app.
-     * Refuses to uninstall Glider itself.
-     */
+    /** Launches Android's official uninstall confirmation dialog for another installed app. */
     fun uninstallApp(appNameOrPackage: String): String {
         val pkg = resolvePackageName(appNameOrPackage) ?: return "app_not_found"
         if (pkg == packageName) return "cannot_uninstall_self"

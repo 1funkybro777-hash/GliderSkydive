@@ -1,0 +1,124 @@
+name: Build Glider Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'windows-app/**'
+      - '.github/workflows/windows-build.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'windows-app/**'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'windows-app/requirements.txt'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Generate build-time API key config
+        shell: pwsh
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          $jsonKey = ConvertTo-Json -InputObject ([string]$env:GEMINI_API_KEY)
+          Set-Content -Path "_build_config.py" -Value "GEMINI_API_KEY = $jsonKey" -Encoding utf8
+
+      - name: Smoke-test Win32 structs, models, SVG, memory, plugins & verification
+        shell: pwsh
+        run: |
+          @'
+          import ctypes, tempfile, pathlib
+          import app_memory, desktop_actions as da, key_store, live_agent, model_manager
+          import offline_router, overlay, plugins, shape_math, sketch_planner, svg_tools, updater, vision_grounder
+
+          assert ctypes.sizeof(da._INPUT) == 40
+          assert ctypes.sizeof(da._MOUSEINPUT) == 32
+          assert ctypes.sizeof(da._KEYBDINPUT) == 24
+          p = live_agent.build_setup_payload(live_agent.PRIMARY_MODEL, False, 'Puck', False, 'balanced', '', True)
+          assert 'thinkingConfig' not in p['setup']['generationConfig']
+          assert 'contextWindowCompression' in p['setup'] and 'sessionResumption' in p['setup']
+          assert p['setup']['realtimeInputConfig']['automaticActivityDetection']['silenceDurationMs'] == 320
+          names = {d['name'] for d in p['setup']['tools'][0]['functionDeclarations']}
+          assert all(d['behavior'] == 'BLOCKING' for d in p['setup']['tools'][0]['functionDeclarations'])
+          assert {'click_target', 'restyle_drawings', 'file_action', 'draw_text', 'system_control', 'verify_action'}.issubset(names)
+          assert callable(vision_grounder.verify_screen) and callable(vision_grounder.critique_drawing)
+          assert vision_grounder.to_device_coords(120, 80, 2.0, 20, 10, 500, 500) == (50, 35)
+          cleaned, rem = svg_tools.clean_svg('<svg viewBox="0 0 100 100"><script>alert(1)</script><rect x="10" y="10" width="50" height="50" onclick="x()"/></svg>')
+          assert 'script' not in cleaned.lower() and 'onclick' not in cleaned.lower() and len(rem) >= 2
+          sts, _ = svg_tools.svg_to_strokes(cleaned)
+          assert len(sts) == 1
+          mem = app_memory.AppMemoryStore(pathlib.Path(tempfile.mkdtemp()))
+          assert mem.save_card('demo', 'tap ok') and 'demo' in mem.list_cards()
+          assert model_manager.classify_error(401, 'API_KEY_INVALID')[0] == 'fatal'
+          assert model_manager.classify_error(429, 'RESOURCE_EXHAUSTED')[0] == 'quota'
+          assert model_manager.rest_thinking_config('gemini-helium') == {'thinkingLevel': 'minimal'}
+          assert model_manager.rest_thinking_config('gemini-4-hydrogen') == {'thinkingLevel': 'low'}
+          assert model_manager.MODEL_MANAGER.set_primary('live', 'gemini-helium')[0] is False
+          a = da.DesktopActions()
+          td = pathlib.Path(tempfile.mkdtemp())
+          (td / 'a.pdf').write_text('x')
+          (td / 'b.pdf').write_text('y')
+          (td / 'c.png').write_text('z')
+          r = a.file_action('sort_by_type', str(td))
+          assert r['verified'] and r['totalMoved'] == 3 and a.undo_stack_count() == 1
+          u = a.undo_last_file_move()
+          assert u['status'] == 'undone_move' and u['restoredCount'] == 3 and (td / 'a.pdf').exists() and not (td / 'PDFs').exists()
+          assert vision_grounder.GROUNDING_MODELS[0] == 'gemini-3.5-flash-lite'
+          assert sketch_planner.MODELS[0] == 'gemini-3.5-flash-lite'
+          calc_res = offline_router.try_execute_local('calculate 12 * 8', a, None)
+          assert calc_res and calc_res['handled'] and '96' in calc_res['summary']
+          assert callable(updater.check_for_update) and updater.APP_VERSION_CODE >= 120
+          assert plugins.uia_plugin.is_available()
+          print('Windows smoke test OK:', live_agent.PRIMARY_MODEL, vision_grounder.GROUNDING_MODELS[0], len(names), 'tools | plugins:', plugins.active_plugins_summary())
+          '@ | python -
+
+      - name: Build Glider.exe with PyInstaller
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name Glider `
+            --icon=assets/glider.ico `
+            --add-data="assets;assets" `
+            --collect-submodules=plugins `
+            --hidden-import=sounddevice `
+            --hidden-import=_sounddevice_data `
+            --hidden-import=websockets `
+            --hidden-import=mss `
+            --hidden-import=PIL.ImageGrab `
+            --hidden-import=PIL._tkinter_finder `
+            --hidden-import=psutil `
+            --hidden-import=uiautomation `
+            --hidden-import=comtypes `
+            --hidden-import=pycaw `
+            --hidden-import=pycaw.pycaw `
+            --hidden-import=screen_brightness_control `
+            --hidden-import=offline_router `
+            --hidden-import=updater `
+            --collect-data sounddevice `
+            main.py
+
+      - name: Upload Glider EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glider-windows-exe
+          path: windows-app/dist/Glider.exe
+          if-no-files-found: error

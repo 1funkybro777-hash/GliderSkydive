@@ -11,3 +11,11 @@ android-app/.gradle/
 android-app/build/
 android-app/app/build/
 *.apk
+windows-app/_build_config.py
+windows-app/build/
+windows-app/dist/
+windows-app/*.spec
+*.exe
+__pycache__/
+*.pyc
+
