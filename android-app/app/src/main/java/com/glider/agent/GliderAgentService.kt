@@ -785,7 +785,7 @@ class GliderAgentService : Service() {
                 val (verified, observed, err) = client.verifyScreen(frame, expectation)
                 AppMemoryStore.recordLesson(
                     this,
-                    activePkg.ifEmpty { "android" },
+                    GliderAccessibilityService.instance?.getCurrentPackage().orEmpty().ifEmpty { "android" },
                     "verify_action",
                     verified,
                     "${expectation.take(48)} -> ${observed.take(68)}",
@@ -1027,7 +1027,7 @@ class GliderAgentService : Service() {
                                 .put("fixHint", cr.fixHint)
                             AppMemoryStore.recordLesson(
                                 this,
-                                activePkg.ifEmpty { "android" },
+                                acc.getCurrentPackage().ifEmpty { "android" },
                                 "draw_critique",
                                 cr.looksGood,
                                 "${subj.take(36)} (${cr.score}/10): ${cr.critique.take(60)}",
