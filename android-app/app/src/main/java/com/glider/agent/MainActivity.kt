@@ -5,9 +5,16 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -18,6 +25,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -30,40 +38,64 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 /**
- * Polished Glider launcher matching the cobalt-blue & deep-navy wings logo.
- * Features a deep-navy hero header, live status pills, gradient Start/Stop button,
- * segmented speed selector, persistent custom instructions, encrypted API key storage,
- * multi-model settings with automatic fallback, and mid-session typed command box.
+ * Glider Android Launcher — Neo-Brutalist 5-Slot UI (HOME · CONTROL · MODELS · HISTORY · KEYS).
+ * Supports warm cream paper (default) and bold warm charcoal dark mode via the header toggle.
+ * Uses solid hard-offset ink drop shadows, bold borders, hazard-gold alert stripes, and the
+ * redesigned geometric paper-glider emblem.
  */
 class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("glider_prefs", Context.MODE_PRIVATE) }
 
-    // Brand Palette (matched to uploaded Glider logo)
-    private val bgLight = Color.parseColor("#F1F5FB")
-    private val navyDeep = Color.parseColor("#071B38")
-    private val navyCard = Color.parseColor("#0B2A5B")
-    private val cobalt = Color.parseColor("#005AE0")
-    private val electricBlue = Color.parseColor("#0088FF")
-    private val ink = Color.parseColor("#0D1B2E")
-    private val muted = Color.parseColor("#5B6B82")
-    private val borderLight = Color.parseColor("#DDE6F2")
-    private val emerald = Color.parseColor("#10B981")
-    private val amber = Color.parseColor("#D97706")
-    private val crimson = Color.parseColor("#DC2626")
+    // ─── Dynamic Neo-Brutalist Palette (Paper default / Dark brutalist toggle) ───
+    private var darkMode = false
+    private var cBg = Color.parseColor("#F4EFE6")
+    private var cBand = Color.parseColor("#E7DFCC")
+    private var cSurface = Color.parseColor("#FAF7F1")
+    private var cInputBg = Color.parseColor("#FFFFFF")
+    private var cInk = Color.parseColor("#141414")
+    private var cMuted = Color.parseColor("#544E45")
+    private var cBorder = Color.parseColor("#111111")
+    private var cShadow = Color.parseColor("#111111")
+    private var cRed = Color.parseColor("#C8282B")
+    private var cGold = Color.parseColor("#F5B400")
+    private var cGoldStripe = Color.parseColor("#DFA000")
+    private var cGreen = Color.parseColor("#0F7A4D")
+    private var cGreenBg = Color.parseColor("#DFF4E9")
+    private var cRedSoftBg = Color.parseColor("#FCE6E6")
+    private var cDotColor = Color.parseColor("#D8D0C0")
 
+    private val slots = listOf("home", "control", "models", "history", "keys")
+    private var currentSlot = "home"
+    private val slotViews = mutableMapOf<String, View>()
+    private val slotTabButtons = mutableMapOf<String, TextView>()
+    private lateinit var mainScroll: ScrollView
+
+    // Header & Banner
     private lateinit var heroStatusDot: TextView
+    private lateinit var hazardBanner: LinearLayout
+    private lateinit var hazardText: TextView
+    private lateinit var hazardActionBtn: TextView
+    private lateinit var hazardDismissBtn: TextView
+    private var hazardDismissed = false
+    private var hazardAction: (() -> Unit)? = null
+
+    // Home Slot
     private lateinit var heroModelPill: TextView
     private lateinit var startButton: TextView
-    private lateinit var accessibilityPill: TextView
-    private lateinit var micPill: TextView
-    private lateinit var overlayPill: TextView
-    private lateinit var apiKeyStatus: TextView
-    private lateinit var apiKeySubtitle: TextView
-    private lateinit var apiKeyInput: EditText
-    private lateinit var apiKeyClearButton: TextView
+    private lateinit var secondaryHomeBtn: TextView
+    private lateinit var accessibilityTile: TextView
+    private lateinit var micTile: TextView
+    private lateinit var overlayTile: TextView
+    private lateinit var apiKeyTile: TextView
     private lateinit var quickTextCard: LinearLayout
     private lateinit var quickTextInput: EditText
+
+    // Control Slot
+    private val speedButtons = mutableMapOf<String, TextView>()
+    private val qualityButtons = mutableMapOf<String, TextView>()
+
+    // Models Slot
     private lateinit var modelLiveActiveText: TextView
     private lateinit var modelLiveReasonText: TextView
     private lateinit var modelRestActiveText: TextView
@@ -76,17 +108,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modelRestFallbacksContainer: LinearLayout
     private lateinit var modelSwitchHistoryContainer: LinearLayout
     private lateinit var modelCheckButton: TextView
-    private lateinit var footerText: TextView
-    private lateinit var historySummaryText: TextView
+    private var updatingModelToggles = false
+
+    // History Slot
+    private lateinit var histDoneCountText: TextView
+    private lateinit var histFailCountText: TextView
+    private lateinit var histPendCountText: TextView
     private lateinit var historyPendingCard: LinearLayout
     private lateinit var historyPendingText: TextView
     private lateinit var historyListContainer: LinearLayout
     private lateinit var undoLastButton: TextView
     private var pendingActionId: Int = -1
-    private val speedButtons = mutableMapOf<String, TextView>()
+
+    // Keys Slot
+    private lateinit var apiKeyStatus: TextView
+    private lateinit var apiKeySubtitle: TextView
+    private lateinit var apiKeyInput: EditText
+    private lateinit var apiKeyClearButton: TextView
     private var apiKeyVisible = false
     private var pendingStartFlow = false
-    private var updatingModelToggles = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -117,6 +157,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GliderAgentService.EXTRA_TEACHING_MODE, prefs.getBoolean("teaching_mode", false))
                 putExtra(GliderAgentService.EXTRA_CONFIRM_SENSITIVE, prefs.getBoolean("confirm_sensitive", true))
                 putExtra(GliderAgentService.EXTRA_SPEED_MODE, prefs.getString("speed_mode", "balanced"))
+                putExtra(GliderAgentService.EXTRA_SCREEN_QUALITY, prefs.getString("screen_quality", "auto"))
                 putExtra(GliderAgentService.EXTRA_CUSTOM_INSTRUCTIONS, prefs.getString("custom_instructions", ""))
             }
             ContextCompat.startForegroundService(this, serviceIntent)
@@ -124,199 +165,341 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyPalette() {
+        darkMode = prefs.getBoolean("dark_theme", false)
+        if (darkMode) {
+            cBg = Color.parseColor("#161513")
+            cBand = Color.parseColor("#211F1B")
+            cSurface = Color.parseColor("#262420")
+            cInputBg = Color.parseColor("#1A1916")
+            cInk = Color.parseColor("#F4EFE6")
+            cMuted = Color.parseColor("#B5AD9E")
+            cBorder = Color.parseColor("#F4EFE6")
+            cShadow = Color.parseColor("#000000")
+            cRed = Color.parseColor("#DC3538")
+            cGold = Color.parseColor("#F5B400")
+            cGoldStripe = Color.parseColor("#D99B00")
+            cGreen = Color.parseColor("#34D399")
+            cGreenBg = Color.parseColor("#143326")
+            cRedSoftBg = Color.parseColor("#3B1A1B")
+            cDotColor = Color.parseColor("#2E2B26")
+        } else {
+            cBg = Color.parseColor("#F4EFE6")
+            cBand = Color.parseColor("#E7DFCC")
+            cSurface = Color.parseColor("#FAF7F1")
+            cInputBg = Color.parseColor("#FFFFFF")
+            cInk = Color.parseColor("#141414")
+            cMuted = Color.parseColor("#544E45")
+            cBorder = Color.parseColor("#111111")
+            cShadow = Color.parseColor("#111111")
+            cRed = Color.parseColor("#C8282B")
+            cGold = Color.parseColor("#F5B400")
+            cGoldStripe = Color.parseColor("#DFA000")
+            cGreen = Color.parseColor("#0F7A4D")
+            cGreenBg = Color.parseColor("#DFF4E9")
+            cRedSoftBg = Color.parseColor("#FCE6E6")
+            cDotColor = Color.parseColor("#DFD7C8")
+        }
+        window.statusBarColor = if (darkMode) Color.parseColor("#0C0B0A") else Color.parseColor("#111111")
+        window.navigationBarColor = cSurface
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ModelManager.ensureLoaded(this)
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(bgLight)
-            isFillViewport = true
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
+        applyPalette()
+        currentSlot = prefs.getString("active_slot", "home")?.takeIf { it in slots } ?: "home"
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = HalftoneDrawable(cBg, cDotColor)
         }
 
-        // ─── Deep Navy Hero Header with Glider Logo ───
-        val hero = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(22), dp(34), dp(22), dp(26))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(navyDeep, navyCard)
-            ).apply {
-                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dp(32).toFloat(), dp(32).toFloat(), dp(32).toFloat(), dp(32).toFloat())
-            }
-        }
-
-        // Top badge row
-        val badgeRow = LinearLayout(this).apply {
+        // ─── 1. Hazard Alert Banner (shown when permission/key missing or pending confirmation) ───
+        hazardBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            visibility = View.GONE
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = HazardStripeDrawable(cGold, cGoldStripe, Color.parseColor("#111111"))
         }
-        badgeRow.addView(TextView(this).apply {
-            text = "AUTONOMOUS AI AGENT"
-            textSize = 10f
-            letterSpacing = 0.14f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#93C5FD"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        heroStatusDot = TextView(this).apply {
-            text = "● Ready"
+        hazardText = TextView(this).apply {
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(999).toFloat()
-                setColor(Color.parseColor("#1AFFFFFF"))
+            setTextColor(Color.parseColor("#111111"))
+            letterSpacing = 0.03f
+            maxLines = 2
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        hazardBanner.addView(hazardText)
+        hazardActionBtn = TextView(this).apply {
+            text = "FIX →"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = hardBox(Color.parseColor("#FAF7F1"), Color.parseColor("#111111"), Color.parseColor("#111111"), 2, 2)
+            setOnClickListener { hazardAction?.invoke() }
+        }
+        hazardBanner.addView(hazardActionBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        hazardDismissBtn = TextView(this).apply {
+            text = "×"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111111"))
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = hardBox(Color.parseColor("#FAF7F1"), Color.parseColor("#111111"), Color.parseColor("#111111"), 2, 2)
+            setOnClickListener {
+                hazardDismissed = true
+                hazardBanner.visibility = View.GONE
             }
         }
-        badgeRow.addView(heroStatusDot)
-        hero.addView(badgeRow)
+        hazardBanner.addView(hazardDismissBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(6) })
+        root.addView(hazardBanner)
 
-        // Logo Emblem Pill
-        val logoFrame = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(22), dp(16), dp(22), dp(16))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat()
-                setColor(Color.WHITE)
-                setStroke(dp(2), Color.parseColor("#3360A5FA"))
-            }
+        // ─── 2. Sticky Neo-Brutalist Top Header Bar ───
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = bottomBorderBox(cSurface, cBorder, 3)
+        }
+        val logoBox = FrameLayout(this).apply {
+            setPadding(dp(4), dp(4), dp(6), dp(6))
+            background = hardBox(Color.parseColor("#F4EFE6"), cBorder, cShadow, 2, 2)
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.glider_mark)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(96), dp(44))
+                layoutParams = FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER)
             })
         }
-        hero.addView(logoFrame, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(20) })
+        header.addView(logoBox)
 
-        hero.addView(TextView(this).apply {
-            text = "Glider"
-            textSize = 30f
+        val brandCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        brandCol.addView(TextView(this).apply {
+            text = "GLIDER"
+            textSize = 20f
+            letterSpacing = 0.06f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cInk)
+        })
+        heroStatusDot = TextView(this).apply {
+            text = "● READY"
+            textSize = 10f
+            letterSpacing = 0.08f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cGreen)
+        }
+        brandCol.addView(heroStatusDot)
+        header.addView(brandCol)
+
+        header.addView(makeHeaderIconBtn("≡") { switchSlot("history") })
+        header.addView(makeHeaderIconBtn(if (darkMode) "☀" else "☾") {
+            prefs.edit()
+                .putBoolean("dark_theme", !darkMode)
+                .putString("active_slot", currentSlot)
+                .apply()
+            recreate()
+        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(8) })
+        root.addView(header)
+
+        // ─── 3. Scrollable Slot Viewport ───
+        mainScroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val slotHost = FrameLayout(this)
+
+        slotViews["home"] = buildHomeSlot()
+        slotViews["control"] = buildControlSlot()
+        slotViews["models"] = buildModelsSlot()
+        slotViews["history"] = buildHistorySlot()
+        slotViews["keys"] = buildKeysSlot()
+
+        slots.forEach { key ->
+            slotViews[key]?.let { v ->
+                v.visibility = if (key == currentSlot) View.VISIBLE else View.GONE
+                slotHost.addView(v, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                ))
+            }
+        }
+        mainScroll.addView(slotHost)
+        root.addView(mainScroll)
+
+        // ─── 4. Chunky Bottom Slot Navigation Bar ───
+        val navBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(10))
+            background = topBorderBox(cSurface, cBorder, 3)
+        }
+        listOf(
+            "home" to "HOME",
+            "control" to "CTRL",
+            "models" to "MODEL",
+            "history" to "LOG",
+            "keys" to "KEY",
+        ).forEachIndexed { idx, (key, label) ->
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 11f
+                letterSpacing = 0.06f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+                setOnClickListener { switchSlot(key) }
+            }
+            slotTabButtons[key] = btn
+            navBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx > 0) marginStart = dp(6)
+            })
+        }
+        root.addView(navBar)
+
+        setContentView(root)
+
+        updateSlotTabs()
+        updateStatusIndicators()
+        updateApiKeyUI()
+        updateModelUI()
+        updateTaskHistoryUI()
+        GliderAgentService.onHistoryChanged = { updateTaskHistoryUI() }
+        ModelManager.onChanged = { updateModelUI() }
+    }
+
+    // ─── Slot 1: HOME ───
+    private fun buildHomeSlot(): View {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Upper hero section
+        val heroBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(18), dp(24), dp(18), dp(22))
+        }
+
+        heroBlock.addView(makeRibbon("FULL RELEASE · LIVE AGENT", -2.5f))
+
+        heroBlock.addView(TextView(this).apply {
+            text = "SPEAK ONCE.\nGLIDER FINISHES IT."
+            textSize = 27f
+            letterSpacing = 0.02f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(14), 0, dp(4))
+            setTextColor(cInk)
+            setPadding(0, dp(16), 0, dp(8))
         })
 
-        hero.addView(TextView(this).apply {
-            text = "Speak once. Glider thinks, navigates & finishes it."
+        heroBlock.addView(TextView(this).apply {
+            text = "Real-time voice, adaptive 1080p vision, OS gestures, smooth vector drawing & automatic model fallback."
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#BFD7FF"))
-            setPadding(dp(8), 0, dp(8), dp(12))
+            setTextColor(cMuted)
+            setPadding(dp(6), 0, dp(6), dp(14))
         })
 
+        // Active model badge (tap to switch Live model)
         heroModelPill = TextView(this).apply {
-            text = "Active Model: ${ModelManager.displayName(ModelManager.activeLiveModel)} ▾"
             textSize = 11f
+            letterSpacing = 0.04f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#DBEAFE"))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(999).toFloat()
-                setColor(Color.parseColor("#243B82F6"))
-                setStroke(dp(1), Color.parseColor("#5593C5FD"))
-            }
+            setTextColor(cInk)
+            setPadding(dp(12), dp(7), dp(14), dp(9))
+            background = hardBox(cSurface, cBorder, cShadow, 2, 3)
             setOnClickListener { showPrimaryPickerDialog(ModelManager.Track.LIVE) }
         }
-        hero.addView(heroModelPill, LinearLayout.LayoutParams(
+        heroBlock.addView(heroModelPill, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(16) })
+        ).apply { bottomMargin = dp(18) })
 
-        // Primary Gradient Action Button inside hero
+        // Giant Crimson CTA Button (echoing DOWNLOAD button in reference)
         startButton = TextView(this).apply {
-            text = "Start Glider"
+            text = "▶  START GLIDER"
             textSize = 16f
+            letterSpacing = 0.08f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setPadding(dp(24), dp(15), dp(24), dp(15))
-            elevation = dp(4).toFloat()
+            setPadding(dp(18), dp(16), dp(22), dp(20))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
             setOnClickListener { startBackgroundFlow() }
         }
-        hero.addView(startButton)
-        root.addView(hero)
+        heroBlock.addView(startButton)
 
-        // ─── Main Content Container ───
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(28))
+        // Secondary Outlined Action Button (echoing SOURCE button in reference)
+        secondaryHomeBtn = TextView(this).apply {
+            text = "⚙  MANAGE MODELS"
+            textSize = 14f
+            letterSpacing = 0.07f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(cInk)
+            setPadding(dp(18), dp(13), dp(22), dp(17))
+            background = hardBox(cSurface, cBorder, cShadow, 2, 4)
+            setOnClickListener {
+                if (GliderAgentService.isRunning) {
+                    quickTextCard.visibility = if (quickTextCard.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                } else {
+                    switchSlot("models")
+                }
+            }
         }
+        heroBlock.addView(secondaryHomeBtn, spacedParams(dp(12)))
 
-        // Compact Permission Status Pills Row
-        val permRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        accessibilityPill = makeStatusPill {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        micPill = makeStatusPill {
-            micPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-        }
-        overlayPill = makeStatusPill {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-        }
-        permRow.addView(accessibilityPill, pillParams(0))
-        permRow.addView(micPill, pillParams(dp(8)))
-        permRow.addView(overlayPill, pillParams(dp(8)))
-        body.addView(permRow)
-
-        // Mid-session Quick Text Command card (visible only while active)
-        quickTextCard = makeCard().apply {
+        // Mid-session live command box (only shown while active)
+        quickTextCard = makeCard(cSurface).apply {
             visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
             addView(TextView(this@MainActivity).apply {
-                text = "Send live command"
-                textSize = 14f
+                text = "SEND LIVE COMMAND"
+                textSize = 11f
+                letterSpacing = 0.08f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(ink)
+                setTextColor(cInk)
                 setPadding(0, 0, 0, dp(8))
             })
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundedBox("#F4F7FC", borderLight, 14)
-                setPadding(dp(12), dp(2), dp(6), dp(2))
             }
             quickTextInput = EditText(this@MainActivity).apply {
                 hint = "Type instead of speaking..."
-                setHintTextColor(Color.parseColor("#8A9AB0"))
-                setTextColor(ink)
-                textSize = 14f
+                setHintTextColor(cMuted)
+                setTextColor(cInk)
+                textSize = 13f
                 isSingleLine = true
-                background = null
-                setPadding(0, dp(10), dp(8), dp(10))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = flatBox(cInputBg, cBorder, 2)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             row.addView(quickTextInput)
             row.addView(TextView(this@MainActivity).apply {
-                text = "Send"
-                textSize = 13f
+                text = "SEND"
+                textSize = 12f
+                letterSpacing = 0.06f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE)
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(cobalt)
-                }
+                setPadding(dp(14), dp(10), dp(16), dp(12))
+                background = hardBox(cRed, cBorder, cShadow, 2, 2)
                 setOnClickListener {
                     val cmd = quickTextInput.text.toString().trim()
                     if (cmd.isNotEmpty() && GliderAgentService.isRunning) {
@@ -328,206 +511,277 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this@MainActivity, "Sent to Glider", Toast.LENGTH_SHORT).show()
                     }
                 }
-            })
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) })
             addView(row)
         }
-        body.addView(quickTextCard, spacedParams(dp(14)))
+        heroBlock.addView(quickTextCard, spacedParams(dp(14)))
 
-        // ─── Intelligence & Speed Card ───
-        val settingsCard = makeCard()
-        settingsCard.addView(TextView(this).apply {
-            text = "Agent Controls"
-            textSize = 16f
+        // Inline credibility / capability line (echoing stars line in reference)
+        heroBlock.addView(TextView(this).apply {
+            text = "★  Gemini Live WS  ·  Helium & Hydrogen REST  ·  RAM-Only"
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
-            setPadding(0, 0, 0, dp(8))
+            setTextColor(cMuted)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, 0)
         })
+        wrap.addView(heroBlock)
 
-        settingsCard.addView(
-            makeSwitchRow(
-                "Speak replies",
-                "Natural voice updates in Hindi or English.",
-                prefs.getBoolean("speak_replies", true)
-            ) { checked -> prefs.edit().putBoolean("speak_replies", checked).apply() }
-        )
-        settingsCard.addView(divider())
-        settingsCard.addView(
-            makeSwitchRow(
-                "Live screen vision",
-                "Low-latency 640p video stream in RAM only.",
-                prefs.getBoolean("share_screen", true)
-            ) { checked -> prefs.edit().putBoolean("share_screen", checked).apply() }
-        )
-        settingsCard.addView(divider())
-        settingsCard.addView(
-            makeSwitchRow(
-                "Teaching Mode",
-                "Highlights buttons instead of tapping.",
-                prefs.getBoolean("teaching_mode", false)
-            ) { checked -> prefs.edit().putBoolean("teaching_mode", checked).apply() }
-        )
-        settingsCard.addView(divider())
-        settingsCard.addView(
-            makeSwitchRow(
-                "Confirm destructive actions",
-                "Ask before uninstall, settings, or sensitive app taps.",
-                prefs.getBoolean("confirm_sensitive", true)
-            ) { checked -> prefs.edit().putBoolean("confirm_sensitive", checked).apply() }
-        )
-
-        // Segmented Speed Control
-        settingsCard.addView(TextView(this).apply {
-            text = "Speed preset"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(0, dp(14), 0, dp(8))
-        })
-
-        val speedBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = roundedBox("#EEF3FA", borderLight, 14)
+        // Secondary Parchment Sand Band (echoing AVAILABLE ON 2x2 grid in reference!)
+        val sandBand = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(18), dp(16), dp(22))
+            background = topBottomBorderBox(cBand, cBorder, 2)
         }
-        speedButtons.clear()
+        sandBand.addView(TextView(this).apply {
+            text = "SYSTEM STATUS"
+            textSize = 12f
+            letterSpacing = 0.12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(cInk)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        accessibilityTile = makeChipTile { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        micTile = makeChipTile { micPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) }
+        row1.addView(accessibilityTile, chipParams(0))
+        row1.addView(micTile, chipParams(dp(10)))
+        sandBand.addView(row1)
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        overlayTile = makeChipTile {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        apiKeyTile = makeChipTile { switchSlot("keys") }
+        row2.addView(overlayTile, chipParams(0))
+        row2.addView(apiKeyTile, chipParams(dp(10)))
+        sandBand.addView(row2, spacedParams(dp(10)))
+
+        // Quick-jump Feature Slots Grid
+        val jumpWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(22), 0, dp(4))
+        }
+        jumpWrap.addView(makeRibbon("SLOTS", -2.5f))
+        jumpWrap.addView(TextView(this).apply {
+            text = "EVERYTHING ORGANIZED"
+            textSize = 18f
+            letterSpacing = 0.04f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cInk)
+            setPadding(0, dp(12), 0, dp(12))
+        })
+
+        val slotRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        slotRow.addView(makeQuickSlotCard("CTRL", "Speed, Vision\n& Safety") { switchSlot("control") }, chipParams(0))
+        slotRow.addView(makeQuickSlotCard("MODEL", "Helium, Live\n& Fallback") { switchSlot("models") }, chipParams(dp(8)))
+        slotRow.addView(makeQuickSlotCard("LOG", "History &\nUndo Last") { switchSlot("history") }, chipParams(dp(8)))
+        jumpWrap.addView(slotRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        sandBand.addView(jumpWrap)
+        wrap.addView(sandBand)
+        return wrap
+    }
+
+    // ─── Slot 2: CONTROL ───
+    private fun buildControlSlot(): View {
+        val wrap = slotContainer()
+        wrap.addView(makeSlotHeader("CONTROL SLOT", "AGENT CONTROLS", "Tune voice, screen resolution, speed, safety & custom prompts."))
+
+        val toggleCard = makeCard(cSurface)
+        toggleCard.addView(makeSwitchRow(
+            "SPEAK REPLIES",
+            "Natural voice updates in Hindi or English.",
+            prefs.getBoolean("speak_replies", true)
+        ) { checked -> prefs.edit().putBoolean("speak_replies", checked).apply() })
+        toggleCard.addView(divider())
+        toggleCard.addView(makeSwitchRow(
+            "LIVE SCREEN VISION",
+            "Adaptive RAM-only capture stream.",
+            prefs.getBoolean("share_screen", true)
+        ) { checked -> prefs.edit().putBoolean("share_screen", checked).apply() })
+        toggleCard.addView(divider())
+        toggleCard.addView(makeSwitchRow(
+            "TEACHING MODE",
+            "Highlights targets instead of tapping.",
+            prefs.getBoolean("teaching_mode", false)
+        ) { checked -> prefs.edit().putBoolean("teaching_mode", checked).apply() })
+        toggleCard.addView(divider())
+        toggleCard.addView(makeSwitchRow(
+            "CONFIRM DESTRUCTIVE ACTIONS",
+            "Ask before uninstall, settings, or sensitive app taps.",
+            prefs.getBoolean("confirm_sensitive", true)
+        ) { checked -> prefs.edit().putBoolean("confirm_sensitive", checked).apply() })
+        wrap.addView(toggleCard, spacedParams(dp(14)))
+
+        // Screen Vision Quality Slot (Full 1080p default — no "lite" cap!)
+        val qualCard = makeCard(cSurface)
+        qualCard.addView(makeFieldTitle("SCREEN VISION QUALITY (FULL ADAPTIVE)"))
+        val qualBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        qualityButtons.clear()
         listOf(
-            "deliberate" to "Deliberate",
-            "balanced" to "Balanced",
-            "fast" to "Fast"
-        ).forEach { (id, label) ->
+            "auto" to "AUTO 1080p",
+            "native" to "NATIVE",
+            "720" to "720p"
+        ).forEachIndexed { idx, (id, label) ->
             val btn = TextView(this).apply {
                 text = label
-                textSize = 13f
+                textSize = 11f
+                letterSpacing = 0.04f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(9), dp(8), dp(9))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(dp(6), dp(10), dp(6), dp(12))
+                setOnClickListener {
+                    prefs.edit().putString("screen_quality", id).apply()
+                    updateQualitySelector()
+                }
+            }
+            qualityButtons[id] = btn
+            qualBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx > 0) marginStart = dp(8)
+            })
+        }
+        qualCard.addView(qualBar, spacedParams(dp(8)))
+        updateQualitySelector()
+
+        // Segmented Speed Control
+        qualCard.addView(makeFieldTitle("ACTION SPEED PRESET").apply {
+            setPadding(0, dp(16), 0, 0)
+        })
+        val speedBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        speedButtons.clear()
+        listOf(
+            "deliberate" to "DELIBERATE",
+            "balanced" to "BALANCED",
+            "fast" to "FAST"
+        ).forEachIndexed { idx, (id, label) ->
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 11f
+                letterSpacing = 0.04f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(10), dp(6), dp(12))
                 setOnClickListener {
                     prefs.edit().putString("speed_mode", id).apply()
                     updateSpeedSelector()
                 }
             }
             speedButtons[id] = btn
-            speedBar.addView(btn)
+            speedBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx > 0) marginStart = dp(8)
+            })
         }
-        settingsCard.addView(speedBar)
+        qualCard.addView(speedBar, spacedParams(dp(8)))
         updateSpeedSelector()
+        wrap.addView(qualCard, spacedParams(dp(14)))
 
-        // Custom Instructions
-        settingsCard.addView(TextView(this).apply {
-            text = "Custom instructions"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(0, dp(16), 0, dp(6))
-        })
+        // Custom Instructions Slot
+        val ciCard = makeCard(cSurface)
+        ciCard.addView(makeFieldTitle("CUSTOM INSTRUCTIONS"))
         val customInput = EditText(this).apply {
             hint = "e.g. Always reply in Hindi. Be concise."
-            setHintTextColor(Color.parseColor("#8A9AB0"))
+            setHintTextColor(cMuted)
             setText(prefs.getString("custom_instructions", ""))
-            setTextColor(ink)
+            setTextColor(cInk)
             textSize = 13f
-            minLines = 2
-            maxLines = 4
+            minLines = 3
+            maxLines = 5
             gravity = Gravity.TOP or Gravity.START
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox("#F4F7FC", borderLight, 14)
+            background = flatBox(cInputBg, cBorder, 2)
         }
-        settingsCard.addView(customInput)
-        settingsCard.addView(TextView(this).apply {
-            text = "Save instructions"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(cobalt)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#E6F0FF"))
-            }
-            setOnClickListener {
-                prefs.edit().putString("custom_instructions", customInput.text.toString().trim()).apply()
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.hideSoftInputFromWindow(customInput.windowToken, 0)
-                Toast.makeText(this@MainActivity, "Instructions saved", Toast.LENGTH_SHORT).show()
-            }
+        ciCard.addView(customInput, spacedParams(dp(8)))
+        ciCard.addView(makeActionButton("SAVE INSTRUCTIONS", true) {
+            prefs.edit().putString("custom_instructions", customInput.text.toString().trim()).apply()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(customInput.windowToken, 0)
+            Toast.makeText(this@MainActivity, "Instructions saved", Toast.LENGTH_SHORT).show()
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
+        ).apply { topMargin = dp(10) })
+        wrap.addView(ciCard, spacedParams(dp(14)))
 
-        // Zero Media Retention badge
-        settingsCard.addView(TextView(this).apply {
-            text = "● Zero media retention — frames & audio stay in RAM only."
+        // Privacy Stamp
+        wrap.addView(TextView(this).apply {
+            text = "●  ZERO MEDIA RETENTION — FRAMES & AUDIO STAY IN RAM ONLY."
             textSize = 11f
-            setTextColor(Color.parseColor("#047857"))
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#ECFDF5"))
-            }
+            letterSpacing = 0.03f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cGreen)
+            setPadding(dp(12), dp(10), dp(14), dp(12))
+            background = hardBox(cGreenBg, cBorder, cShadow, 2, 3)
         }, spacedParams(dp(14)))
-        body.addView(settingsCard, spacedParams(dp(14)))
+        return wrap
+    }
 
-        // ─── Model Settings & Fallback Card ───
-        val modelCard = makeCard()
-        val modelHeader = LinearLayout(this).apply {
+    // ─── Slot 3: MODELS ───
+    private fun buildModelsSlot(): View {
+        val wrap = slotContainer()
+        val headRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        modelHeader.addView(TextView(this).apply {
-            text = "Models & Fallback"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
+        headRow.addView(makeSlotHeader("MODEL SLOT", "MODELS & FALLBACK", "Separate Live WS & REST tracks with automatic quota recovery.").apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        modelCheckButton = TextView(this).apply {
-            text = "Check Models"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(cobalt)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#E6F0FF"))
-            }
-            setOnClickListener { checkModelsAvailability() }
-        }
-        modelHeader.addView(modelCheckButton)
-        modelCard.addView(modelHeader)
+        wrap.addView(headRow)
 
-        // Active model summary box
-        val activeBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox("#F4F7FC", borderLight, 14)
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
         }
+        modelCheckButton = makeActionButton("CHECK MODELS", false) { checkModelsAvailability() }
+        actionBar.addView(modelCheckButton)
+        actionBar.addView(makeActionButton("+ CUSTOM MODEL", true) { showAddCustomModelDialog() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) })
+        wrap.addView(actionBar)
+
+        // Active status cards
+        val activeCard = makeCard(cBand)
         modelLiveActiveText = TextView(this).apply {
-            textSize = 13f
+            textSize = 14f
+            letterSpacing = 0.02f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
+            setTextColor(cInk)
         }
         modelLiveReasonText = TextView(this).apply {
             textSize = 11f
-            setTextColor(muted)
-            setPadding(0, dp(2), 0, dp(6))
+            setTextColor(cMuted)
+            setPadding(0, dp(2), 0, dp(8))
         }
         modelRestActiveText = TextView(this).apply {
-            textSize = 12f
+            textSize = 13f
+            letterSpacing = 0.02f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
+            setTextColor(cInk)
         }
         modelRestReasonText = TextView(this).apply {
             textSize = 11f
-            setTextColor(muted)
+            setTextColor(cMuted)
             setPadding(0, dp(2), 0, 0)
         }
-        activeBox.addView(modelLiveActiveText)
-        activeBox.addView(modelLiveReasonText)
-        activeBox.addView(modelRestActiveText)
-        activeBox.addView(modelRestReasonText)
-        modelCard.addView(activeBox, spacedParams(dp(10)))
+        activeCard.addView(modelLiveActiveText)
+        activeCard.addView(modelLiveReasonText)
+        activeCard.addView(divider())
+        activeCard.addView(modelRestActiveText.apply { setPadding(0, dp(8), 0, 0) })
+        activeCard.addView(modelRestReasonText)
+        wrap.addView(activeCard, spacedParams(dp(12)))
 
+        // Toggles card
+        val toggleCard = makeCard(cSurface)
         modelAutoFallbackSwitch = Switch(this).apply {
             isChecked = ModelManager.autoFallback
             setOnCheckedChangeListener { _, checked ->
@@ -536,12 +790,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        modelCard.addView(makeBoundSwitchRow(
-            "Automatic fallback",
-            "Switch on quota (429) or temporary errors. Stops on invalid API key.",
+        toggleCard.addView(makeBoundSwitchRow(
+            "AUTOMATIC FALLBACK",
+            "Switch on quota (429) or outage. Stops on invalid API key.",
             modelAutoFallbackSwitch,
         ))
-        modelCard.addView(divider())
+        toggleCard.addView(divider())
         modelAutoReturnSwitch = Switch(this).apply {
             isChecked = ModelManager.autoReturnPrimary
             setOnCheckedChangeListener { _, checked ->
@@ -550,138 +804,97 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        modelCard.addView(makeBoundSwitchRow(
-            "Auto-return to primary",
+        toggleCard.addView(makeBoundSwitchRow(
+            "AUTO-RETURN TO PRIMARY",
             "Switch back cleanly when idle and cooldown expires.",
             modelAutoReturnSwitch,
         ))
-        modelCard.addView(divider())
+        wrap.addView(toggleCard, spacedParams(dp(12)))
 
-        // Live WebSocket track
-        modelCard.addView(TextView(this).apply {
-            text = "Live Voice & Screen (Bidi WebSocket)"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
-            setPadding(0, dp(12), 0, dp(2))
-        })
-        modelCard.addView(TextView(this).apply {
+        // Live WS card
+        val liveCard = makeCard(cSurface)
+        liveCard.addView(makeFieldTitle("LIVE VOICE & SCREEN (BIDI WEBSOCKET)"))
+        liveCard.addView(TextView(this).apply {
             text = "Only native Live API models support real-time audio streaming."
             textSize = 11f
-            setTextColor(muted)
-            setPadding(0, 0, 0, dp(6))
+            setTextColor(cMuted)
+            setPadding(0, dp(2), 0, dp(8))
         })
         modelLivePrimaryBtn = makePickerButton { showPrimaryPickerDialog(ModelManager.Track.LIVE) }
-        modelCard.addView(modelLivePrimaryBtn)
+        liveCard.addView(modelLivePrimaryBtn)
         modelLiveFallbacksContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(4))
+            setPadding(0, dp(6), 0, 0)
         }
-        modelCard.addView(modelLiveFallbacksContainer)
+        liveCard.addView(modelLiveFallbacksContainer)
+        wrap.addView(liveCard, spacedParams(dp(12)))
 
-        modelCard.addView(divider())
-
-        // REST Vision/Sketch track (Helium & Hydrogen live here!)
-        modelCard.addView(TextView(this).apply {
-            text = "Vision, Verify & Sketch (REST generateContent)"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
-            setPadding(0, dp(12), 0, dp(2))
-        })
-        modelCard.addView(TextView(this).apply {
-            text = "Gemini Helium & 4 Hydrogen run here — they do not support Live WS audio."
+        // REST card (Helium & Hydrogen)
+        val restCard = makeCard(cSurface)
+        restCard.addView(makeFieldTitle("VISION, VERIFY & SKETCH (REST)"))
+        restCard.addView(TextView(this).apply {
+            text = "Gemini Helium & 4 Hydrogen run here (no Live WS audio)."
             textSize = 11f
-            setTextColor(muted)
-            setPadding(0, 0, 0, dp(6))
+            setTextColor(cMuted)
+            setPadding(0, dp(2), 0, dp(8))
         })
         modelRestPrimaryBtn = makePickerButton { showPrimaryPickerDialog(ModelManager.Track.REST) }
-        modelCard.addView(modelRestPrimaryBtn)
+        restCard.addView(modelRestPrimaryBtn)
         modelRestFallbacksContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(6), 0, 0)
         }
-        modelCard.addView(modelRestFallbacksContainer)
+        restCard.addView(modelRestFallbacksContainer)
+        wrap.addView(restCard, spacedParams(dp(12)))
 
-        modelCard.addView(TextView(this).apply {
-            text = "+ Add custom model ID"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(cobalt)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#E6F0FF"))
-            }
-            setOnClickListener { showAddCustomModelDialog() }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(4) })
-
-        modelCard.addView(TextView(this).apply {
-            text = "Model switching history"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(0, dp(14), 0, dp(4))
-        })
+        // Switch history card
+        val swCard = makeCard(cSurface)
+        swCard.addView(makeFieldTitle("SWITCH HISTORY"))
         modelSwitchHistoryContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
         }
-        modelCard.addView(modelSwitchHistoryContainer)
-        body.addView(modelCard, spacedParams(dp(14)))
+        swCard.addView(modelSwitchHistoryContainer)
+        wrap.addView(swCard, spacedParams(dp(12)))
+        return wrap
+    }
 
-        // ─── Lightweight Task History & Recovery Card ───
-        val historyCard = makeCard()
-        val histHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        histHeader.addView(TextView(this).apply {
-            text = "Task History"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        historySummaryText = TextView(this).apply {
-            text = "✓ 0 · ✗ 0 · ⏳ 0"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = roundedBox("#EEF3FA", borderLight, 10)
-        }
-        histHeader.addView(historySummaryText)
-        historyCard.addView(histHeader)
+    // ─── Slot 4: HISTORY ───
+    private fun buildHistorySlot(): View {
+        val wrap = slotContainer()
+        wrap.addView(makeSlotHeader("LOG SLOT", "TASK HISTORY", "Track completed, failed & pending actions and undo recent changes."))
 
-        // Pending confirmation banner (shown only when an action awaits confirmation)
+        val statRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        histDoneCountText = makeStatBox("0", "DONE", cGreenBg, cGreen)
+        histFailCountText = makeStatBox("0", "FAIL", cRedSoftBg, cRed)
+        histPendCountText = makeStatBox("0", "WAIT", cBand, cInk)
+        statRow.addView(histDoneCountText, chipParams(0))
+        statRow.addView(histFailCountText, chipParams(dp(8)))
+        statRow.addView(histPendCountText, chipParams(dp(8)))
+        wrap.addView(statRow, spacedParams(dp(14)))
+
+        // Pending confirmation hazard card
         historyPendingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox("#FFFBEB", Color.parseColor("#F59E0B"), 12)
+            setPadding(dp(12), dp(12), dp(14), dp(14))
+            background = hardBox(cGold, Color.parseColor("#111111"), cShadow, 2, 4)
             historyPendingText = TextView(this@MainActivity).apply {
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#92400E"))
-                setPadding(0, 0, 0, dp(8))
+                setTextColor(Color.parseColor("#111111"))
+                setPadding(0, 0, 0, dp(10))
             }
             addView(historyPendingText)
-            val pBtnRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
+            val pBtnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             pBtnRow.addView(TextView(this@MainActivity).apply {
-                text = "Approve"
+                text = "APPROVE"
                 textSize = 12f
+                letterSpacing = 0.05f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE)
-                setPadding(dp(14), dp(7), dp(14), dp(7))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(9).toFloat()
-                    setColor(emerald)
-                }
+                setPadding(dp(14), dp(8), dp(16), dp(10))
+                background = hardBox(Color.parseColor("#0F7A4D"), Color.parseColor("#111111"), Color.parseColor("#111111"), 2, 2)
                 setOnClickListener {
                     if (pendingActionId > 0) {
                         startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
@@ -692,12 +905,13 @@ class MainActivity : AppCompatActivity() {
                 }
             })
             pBtnRow.addView(TextView(this@MainActivity).apply {
-                text = "Cancel"
+                text = "CANCEL"
                 textSize = 12f
+                letterSpacing = 0.05f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(crimson)
-                setPadding(dp(14), dp(7), dp(14), dp(7))
-                background = roundedBox("#FEF2F2", Color.parseColor("#FECACA"), 9)
+                setTextColor(Color.WHITE)
+                setPadding(dp(14), dp(8), dp(16), dp(10))
+                background = hardBox(cRed, Color.parseColor("#111111"), Color.parseColor("#111111"), 2, 2)
                 setOnClickListener {
                     if (pendingActionId > 0) {
                         startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
@@ -709,117 +923,93 @@ class MainActivity : AppCompatActivity() {
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(8) })
+            ).apply { marginStart = dp(10) })
             addView(pBtnRow)
         }
-        historyCard.addView(historyPendingCard, spacedParams(dp(10)))
+        wrap.addView(historyPendingCard, spacedParams(dp(12)))
 
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        undoLastButton = makeActionButton("UNDO LAST", true) {
+            startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
+                action = GliderAgentService.ACTION_UNDO_LAST
+            })
+        }
+        btnRow.addView(undoLastButton)
+        btnRow.addView(makeActionButton("REFRESH", false) { updateTaskHistoryUI() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) })
+        btnRow.addView(makeActionButton("CLEAR", false) { GliderAgentService.clearTaskHistory() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) })
+        wrap.addView(btnRow, spacedParams(dp(12)))
+
+        val listCard = makeCard(cSurface)
         historyListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, dp(4))
         }
-        historyCard.addView(historyListContainer)
+        listCard.addView(historyListContainer)
+        wrap.addView(listCard, spacedParams(dp(12)))
+        return wrap
+    }
 
-        val histBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        undoLastButton = TextView(this).apply {
-            text = "Undo Last"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(cobalt)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#E6F0FF"))
-            }
-            setOnClickListener {
-                startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
-                    action = GliderAgentService.ACTION_UNDO_LAST
-                })
-            }
-        }
-        histBtnRow.addView(undoLastButton)
-        histBtnRow.addView(TextView(this).apply {
-            text = "Refresh"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = roundedBox("#EEF3FA", borderLight, 10)
-            setOnClickListener { updateTaskHistoryUI() }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { marginStart = dp(8) })
-        histBtnRow.addView(TextView(this).apply {
-            text = "Clear"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = roundedBox("#EEF3FA", borderLight, 10)
-            setOnClickListener { GliderAgentService.clearTaskHistory() }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { marginStart = dp(8) })
-        historyCard.addView(histBtnRow)
-        body.addView(historyCard, spacedParams(dp(14)))
+    // ─── Slot 5: KEYS ───
+    private fun buildKeysSlot(): View {
+        val wrap = slotContainer()
+        wrap.addView(makeSlotHeader("KEY VAULT", "GEMINI API KEY", "Stored encrypted on-device with Android Keystore AES-GCM."))
 
-        // ─── API Key Card ───
-        val apiCard = makeCard()
-        val apiHeader = LinearLayout(this).apply {
+        val apiCard = makeCard(cSurface)
+        val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        apiHeader.addView(TextView(this).apply {
-            text = "Gemini API Key"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
+        statusRow.addView(makeFieldTitle("KEY STATUS").apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         apiKeyStatus = TextView(this).apply {
-            textSize = 12f
+            textSize = 11f
+            letterSpacing = 0.05f
             typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = flatBox(cBand, cBorder, 2)
         }
-        apiHeader.addView(apiKeyStatus)
-        apiCard.addView(apiHeader)
+        statusRow.addView(apiKeyStatus)
+        apiCard.addView(statusRow)
 
         apiKeySubtitle = TextView(this).apply {
             textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(4), 0, dp(10))
+            setTextColor(cMuted)
+            setPadding(0, dp(6), 0, dp(12))
         }
         apiCard.addView(apiKeySubtitle)
 
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBox("#F4F7FC", borderLight, 14)
-            setPadding(dp(12), dp(2), dp(12), dp(2))
+            background = flatBox(cInputBg, cBorder, 2)
+            setPadding(dp(10), dp(2), dp(8), dp(2))
         }
         apiKeyInput = EditText(this).apply {
             hint = "Paste Gemini API key"
-            setHintTextColor(Color.parseColor("#8A9AB0"))
-            setTextColor(ink)
+            setHintTextColor(cMuted)
+            setTextColor(cInk)
             textSize = 13f
             typeface = Typeface.MONOSPACE
             background = null
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setPadding(0, dp(10), dp(8), dp(10))
+            setPadding(0, dp(11), dp(8), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val toggleVisibility = TextView(this).apply {
-            text = "Show"
-            textSize = 12f
+            text = "SHOW"
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(cobalt)
-            setPadding(dp(8), dp(8), dp(2), dp(8))
+            setTextColor(cRed)
+            setPadding(dp(8), dp(8), dp(4), dp(8))
             setOnClickListener {
                 apiKeyVisible = !apiKeyVisible
                 val sel = apiKeyInput.selectionEnd
@@ -830,7 +1020,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 apiKeyInput.typeface = Typeface.MONOSPACE
                 if (sel >= 0) apiKeyInput.setSelection(sel.coerceAtMost(apiKeyInput.text.length))
-                text = if (apiKeyVisible) "Hide" else "Show"
+                text = if (apiKeyVisible) "HIDE" else "SHOW"
             }
         }
         inputRow.addView(apiKeyInput)
@@ -839,59 +1029,31 @@ class MainActivity : AppCompatActivity() {
 
         val apiBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(12), 0, 0)
         }
-        apiBtnRow.addView(TextView(this).apply {
-            text = "Save key"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(cobalt)
-            }
-            setOnClickListener { saveApiKey() }
+        apiBtnRow.addView(makeActionButton("SAVE KEY", true) { saveApiKey() })
+        apiKeyClearButton = makeActionButton("CLEAR", false) { clearCustomApiKey() }
+        apiCard.addView(apiBtnRow.apply {
+            addView(apiKeyClearButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) })
         })
-        apiKeyClearButton = TextView(this).apply {
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(muted)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#EEF3FA"))
-            }
-            setOnClickListener { clearCustomApiKey() }
-        }
-        apiBtnRow.addView(apiKeyClearButton, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { marginStart = dp(10) })
-        apiCard.addView(apiBtnRow)
-        body.addView(apiCard, spacedParams(dp(14)))
+        wrap.addView(apiCard, spacedParams(dp(14)))
 
-        // Subtle footer branding
-        footerText = TextView(this).apply {
-            text = "${ModelManager.displayName(ModelManager.activeLiveModel)} · ${ModelManager.displayName(ModelManager.activeRestModel)} · SmoothDraw · VectorText · System"
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#8A9AB0"))
-            setPadding(0, dp(18), 0, dp(4))
-        }
-        body.addView(footerText)
-
-        root.addView(body)
-        scroll.addView(root)
-        setContentView(scroll)
-
-        updateStatusIndicators()
-        updateApiKeyUI()
-        updateModelUI()
-        updateTaskHistoryUI()
-        GliderAgentService.onHistoryChanged = { updateTaskHistoryUI() }
-        ModelManager.onChanged = { updateModelUI() }
+        val infoCard = makeCard(cBand)
+        infoCard.addView(makeFieldTitle("BUILD & PLUGINS"))
+        infoCard.addView(TextView(this).apply {
+            text = "Build: Full Release APK (v${BuildConfig.VERSION_NAME})\nPlugins: SmoothDraw · VectorText · System\nTheme: ${if (darkMode) "Dark Brutalist" else "Paper Cream"}"
+            textSize = 12f
+            setTextColor(cInk)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        infoCard.addView(makeActionButton("OPEN GITHUB REPO →", false) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/1funkybro777-hash/GliderSkydive")))
+        })
+        wrap.addView(infoCard, spacedParams(dp(14)))
+        return wrap
     }
 
     override fun onDestroy() {
@@ -905,59 +1067,146 @@ class MainActivity : AppCompatActivity() {
         updateStatusIndicators()
         updateApiKeyUI()
         updateSpeedSelector()
+        updateQualitySelector()
         updateModelUI()
         updateTaskHistoryUI()
         quickTextCard.visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
     }
 
-    private fun makeBoundSwitchRow(titleText: String, descText: String, sw: Switch): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
+    private fun switchSlot(slot: String) {
+        if (slot !in slots) return
+        currentSlot = slot
+        prefs.edit().putString("active_slot", slot).apply()
+        slots.forEach { key ->
+            slotViews[key]?.visibility = if (key == slot) View.VISIBLE else View.GONE
         }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        col.addView(TextView(this).apply {
-            text = titleText
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
-        })
-        col.addView(TextView(this).apply {
-            text = descText
-            textSize = 11f
-            setTextColor(muted)
-        })
-        row.addView(col)
-        row.addView(sw)
-        return row
+        updateSlotTabs()
+        mainScroll.scrollTo(0, 0)
     }
 
-    private fun makePickerButton(onClick: () -> Unit): TextView = TextView(this).apply {
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(ink)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = roundedBox("#F4F7FC", borderLight, 12)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        setOnClickListener { onClick() }
+    private fun updateSlotTabs() {
+        slots.forEach { key ->
+            val tv = slotTabButtons[key]
+            if (tv != null) {
+                if (key == currentSlot) {
+                    tv.setTextColor(Color.WHITE)
+                    tv.background = hardBox(cRed, cBorder, cShadow, 2, 2)
+                } else {
+                    tv.setTextColor(cInk)
+                    tv.background = flatBox(cBg, cBorder, 2)
+                }
+            }
+        }
+    }
+
+    private fun updateQualitySelector() {
+        val active = prefs.getString("screen_quality", "auto") ?: "auto"
+        qualityButtons.forEach { (id, tv) ->
+            if (id == active) {
+                tv.setTextColor(Color.WHITE)
+                tv.background = hardBox(cRed, cBorder, cShadow, 2, 2)
+            } else {
+                tv.setTextColor(cInk)
+                tv.background = flatBox(cInputBg, cBorder, 2)
+            }
+        }
+    }
+
+    private fun updateSpeedSelector() {
+        val active = prefs.getString("speed_mode", "balanced") ?: "balanced"
+        speedButtons.forEach { (id, tv) ->
+            if (id == active) {
+                tv.setTextColor(Color.WHITE)
+                tv.background = hardBox(cRed, cBorder, cShadow, 2, 2)
+            } else {
+                tv.setTextColor(cInk)
+                tv.background = flatBox(cInputBg, cBorder, 2)
+            }
+        }
+    }
+
+    private fun updateHazardBanner() {
+        val pending = GliderAgentService.getPendingEntry()
+        if (pending != null) {
+            hazardText.text = "CONFIRM: ${pending.detail.ifBlank { pending.tool }}"
+            hazardActionBtn.text = "OPEN →"
+            hazardAction = { switchSlot("history") }
+            hazardBanner.visibility = View.VISIBLE
+            return
+        }
+        if (hazardDismissed) {
+            hazardBanner.visibility = View.GONE
+            return
+        }
+        val missingKey = ApiKeyStore.resolve(this).isBlank()
+        val missingAcc = GliderAccessibilityService.instance == null
+        val missingOvl = !Settings.canDrawOverlays(this)
+        when {
+            missingKey -> {
+                hazardText.text = "API KEY REQUIRED TO ACTIVATE GLIDER"
+                hazardActionBtn.text = "ADD →"
+                hazardAction = { switchSlot("keys") }
+                hazardBanner.visibility = View.VISIBLE
+            }
+            missingAcc -> {
+                hazardText.text = "ENABLE ACCESSIBILITY CONTROL"
+                hazardActionBtn.text = "NOW"
+                hazardAction = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                hazardBanner.visibility = View.VISIBLE
+            }
+            missingOvl -> {
+                hazardText.text = "ENABLE DISPLAY OVER OTHER APPS"
+                hazardActionBtn.text = "NOW"
+                hazardAction = {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }
+                hazardBanner.visibility = View.VISIBLE
+            }
+            else -> hazardBanner.visibility = View.GONE
+        }
+    }
+
+    private fun updateStatusIndicators() {
+        val running = GliderAgentService.isRunning
+        if (running) {
+            heroStatusDot.text = "● LIVE ACTIVE"
+            heroStatusDot.setTextColor(cRed)
+            startButton.text = "■  STOP GLIDER"
+            startButton.background = hardBox(Color.parseColor("#111111"), cRed, cRed, 3, 4)
+            secondaryHomeBtn.text = "✎  LIVE COMMAND"
+        } else {
+            heroStatusDot.text = "● READY"
+            heroStatusDot.setTextColor(cGreen)
+            startButton.text = "▶  START GLIDER"
+            startButton.background = hardBox(cRed, cBorder, cShadow, 3, 4)
+            secondaryHomeBtn.text = "⚙  MANAGE MODELS"
+        }
+
+        val accOn = GliderAccessibilityService.instance != null
+        styleChipTile(accessibilityTile, "Control", accOn)
+
+        val micOn = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        styleChipTile(micTile, "Mic", micOn)
+
+        val overlayOn = Settings.canDrawOverlays(this)
+        styleChipTile(overlayTile, "Overlay", overlayOn)
+
+        val keyOn = ApiKeyStore.resolve(this).isNotBlank()
+        styleChipTile(apiKeyTile, "API Key", keyOn)
+
+        updateHazardBanner()
     }
 
     private fun updateModelUI() {
         val liveActive = ModelManager.displayName(ModelManager.activeLiveModel)
         val restActive = ModelManager.displayName(ModelManager.activeRestModel)
-        heroModelPill.text = "Active Model: $liveActive ▾"
-        modelLiveActiveText.text = "Active Model: $liveActive"
+        heroModelPill.text = "ACTIVE: ${liveActive.uppercase()}  ▾"
+        modelLiveActiveText.text = "ACTIVE MODEL: ${liveActive.uppercase()}"
         modelLiveReasonText.text = "Reason: ${ModelManager.lastLiveReason}"
-        modelRestActiveText.text = "Vision / Sketch: $restActive"
+        modelRestActiveText.text = "VISION / SKETCH: ${restActive.uppercase()}"
         modelRestReasonText.text = "Reason: ${ModelManager.lastRestReason}"
-        footerText.text = "$liveActive · $restActive · SmoothDraw · VectorText · System"
 
         updatingModelToggles = true
         modelAutoFallbackSwitch.isChecked = ModelManager.autoFallback
@@ -966,8 +1215,8 @@ class MainActivity : AppCompatActivity() {
 
         val livePrimarySpec = ModelManager.getSpec(ModelManager.livePrimary)
         val restPrimarySpec = ModelManager.getSpec(ModelManager.restPrimary)
-        modelLivePrimaryBtn.text = "Primary: ${ModelManager.displayName(ModelManager.livePrimary)}  [${livePrimarySpec?.badge ?: "Live WS"}]  ▾"
-        modelRestPrimaryBtn.text = "Primary: ${ModelManager.displayName(ModelManager.restPrimary)}  [${restPrimarySpec?.badge ?: "REST"}]  ▾"
+        modelLivePrimaryBtn.text = "PRIMARY: ${ModelManager.displayName(ModelManager.livePrimary)}  [${livePrimarySpec?.badge ?: "Live WS"}]  ▾"
+        modelRestPrimaryBtn.text = "PRIMARY: ${ModelManager.displayName(ModelManager.restPrimary)}  [${restPrimarySpec?.badge ?: "REST"}]  ▾"
 
         renderFallbackRows(modelLiveFallbacksContainer, ModelManager.Track.LIVE)
         renderFallbackRows(modelRestFallbacksContainer, ModelManager.Track.REST)
@@ -977,8 +1226,8 @@ class MainActivity : AppCompatActivity() {
         if (events.isEmpty()) {
             modelSwitchHistoryContainer.addView(TextView(this).apply {
                 text = "No model switches yet."
-                textSize = 11f
-                setTextColor(muted)
+                textSize = 12f
+                setTextColor(cMuted)
                 setPadding(0, dp(2), 0, dp(2))
             })
         } else {
@@ -986,32 +1235,33 @@ class MainActivity : AppCompatActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(4), 0, dp(4))
+                    setPadding(dp(8), dp(7), dp(8), dp(7))
+                    background = flatBox(cInputBg, cBorder, 1)
                 }
                 row.addView(TextView(this).apply {
                     text = ev.time
                     textSize = 10f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(muted)
+                    setTextColor(cMuted)
                     setPadding(0, 0, dp(6), 0)
                 })
                 row.addView(TextView(this).apply {
                     text = if (ev.track == ModelManager.Track.LIVE) "LIVE" else "REST"
                     textSize = 9f
                     typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(cobalt)
+                    setTextColor(Color.WHITE)
                     setPadding(dp(5), dp(2), dp(5), dp(2))
-                    background = roundedBox("#E6F0FF", cobalt, 6)
+                    background = flatBox(if (ev.track == ModelManager.Track.LIVE) cRed else Color.parseColor("#111111"), cBorder, 1)
                 })
                 row.addView(TextView(this).apply {
                     text = "${ev.fromModel} → ${ev.toModel} · ${ev.reason}"
                     textSize = 11f
-                    setTextColor(ink)
+                    setTextColor(cInk)
                     maxLines = 2
                     setPadding(dp(7), 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                modelSwitchHistoryContainer.addView(row)
+                modelSwitchHistoryContainer.addView(row, spacedParams(dp(5)))
             }
         }
     }
@@ -1023,7 +1273,7 @@ class MainActivity : AppCompatActivity() {
             container.addView(TextView(this).apply {
                 text = "No fallback models configured."
                 textSize = 11f
-                setTextColor(muted)
+                setTextColor(cMuted)
                 setPadding(dp(4), dp(4), dp(4), dp(4))
             })
             return
@@ -1031,26 +1281,26 @@ class MainActivity : AppCompatActivity() {
         fallbacks.forEachIndexed { idx, mid ->
             val status = ModelManager.statusLabel(mid)
             val statusColor = when {
-                status.startsWith("Cooldown") -> amber
-                status == "Not listed" -> crimson
-                status == "Available" -> Color.parseColor("#047857")
-                else -> muted
+                status.startsWith("Cooldown") -> Color.parseColor("#B45309")
+                status == "Not listed" -> cRed
+                status == "Available" -> cGreen
+                else -> cMuted
             }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(5), dp(4), dp(5))
-                background = roundedBox("#F8FAFD", borderLight, 10)
+                setPadding(dp(10), dp(7), dp(6), dp(7))
+                background = flatBox(cInputBg, cBorder, 2)
             }
             val infoCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             infoCol.addView(TextView(this).apply {
-                text = "Fallback ${idx + 1}: ${ModelManager.displayName(mid)}"
+                text = "#${idx + 1}  ${ModelManager.displayName(mid)}"
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(ink)
+                setTextColor(cInk)
             })
             infoCol.addView(TextView(this).apply {
                 text = "$mid · $status"
@@ -1066,26 +1316,142 @@ class MainActivity : AppCompatActivity() {
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(4) })
-            container.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4) })
+            ).apply { marginStart = dp(5) })
+            container.addView(row, spacedParams(dp(5)))
         }
     }
 
-    private fun makeSmallIconButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(cobalt)
-        gravity = Gravity.CENTER
-        setPadding(dp(10), dp(5), dp(10), dp(5))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(8).toFloat()
-            setColor(Color.parseColor("#E6F0FF"))
+    private fun updateTaskHistoryUI() {
+        val entries = GliderAgentService.getTaskHistory()
+        val doneCount = entries.count { it.status == "completed" }
+        val failCount = entries.count { it.status == "failed" }
+        val pendCount = entries.count { it.status == "pending" }
+        histDoneCountText.text = "$doneCount\nDONE"
+        histFailCountText.text = "$failCount\nFAIL"
+        histPendCountText.text = "$pendCount\nWAIT"
+
+        val uCount = GliderAgentService.undoCount()
+        undoLastButton.text = if (uCount > 0) "UNDO LAST ($uCount)" else "UNDO LAST"
+
+        val pending = GliderAgentService.getPendingEntry()
+        if (pending != null) {
+            pendingActionId = pending.id
+            historyPendingText.text = "PENDING [${pending.time}]: ${pending.detail.ifBlank { pending.tool }}"
+            historyPendingCard.visibility = View.VISIBLE
+        } else {
+            pendingActionId = -1
+            historyPendingCard.visibility = View.GONE
         }
-        setOnClickListener { onClick() }
+        updateHazardBanner()
+
+        historyListContainer.removeAllViews()
+        if (entries.isEmpty()) {
+            historyListContainer.addView(TextView(this).apply {
+                text = "Completed, failed, and pending actions will appear here with timestamps."
+                textSize = 12f
+                setTextColor(cMuted)
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            return
+        }
+
+        entries.takeLast(16).asReversed().forEach { entry ->
+            val (badgeFg, badgeBg, statusText) = when (entry.status) {
+                "completed" -> Triple(cGreen, cGreenBg, "DONE")
+                "failed" -> Triple(cRed, cRedSoftBg, "FAIL")
+                "pending" -> Triple(Color.parseColor("#111111"), cGold, "WAIT")
+                else -> Triple(cInk, cBand, entry.status.uppercase())
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                background = flatBox(cInputBg, cBorder, 1)
+            }
+            row.addView(TextView(this).apply {
+                text = entry.time
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTextColor(cMuted)
+                setPadding(0, 0, dp(6), 0)
+            })
+            row.addView(TextView(this).apply {
+                text = statusText
+                textSize = 9f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(badgeFg)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = flatBox(badgeBg, cBorder, 1)
+            })
+            val desc = if (entry.detail.isNotBlank()) "${entry.tool} · ${entry.detail}" else entry.tool
+            row.addView(TextView(this).apply {
+                text = desc
+                textSize = 11f
+                setTextColor(cInk)
+                maxLines = 2
+                setPadding(dp(8), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            historyListContainer.addView(row, spacedParams(dp(5)))
+        }
+    }
+
+    private fun updateApiKeyUI() {
+        val customKey = ApiKeyStore.getCustomKey(this)
+        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
+        when {
+            customKey.isNotBlank() -> {
+                apiKeyStatus.text = "● CUSTOM KEY"
+                apiKeyStatus.setTextColor(cGreen)
+                apiKeySubtitle.text = "Encrypted on device (${ApiKeyStore.maskedPreview(customKey)})"
+                apiKeyClearButton.visibility = View.VISIBLE
+                apiKeyClearButton.text = if (buildKey.isNotBlank()) "USE BUILT-IN" else "CLEAR"
+            }
+            buildKey.isNotBlank() -> {
+                apiKeyStatus.text = "● BUILT-IN"
+                apiKeyStatus.setTextColor(cInk)
+                apiKeySubtitle.text = "Using default key (${ApiKeyStore.maskedPreview(buildKey)}). Paste below to override."
+                apiKeyClearButton.visibility = View.GONE
+            }
+            else -> {
+                apiKeyStatus.text = "MISSING"
+                apiKeyStatus.setTextColor(cRed)
+                apiKeySubtitle.text = "Paste your Gemini API key to activate Glider."
+                apiKeyClearButton.visibility = View.GONE
+            }
+        }
+        updateHazardBanner()
+    }
+
+    private fun saveApiKey() {
+        val entered = apiKeyInput.text.toString().trim()
+        if (entered.isBlank()) {
+            Toast.makeText(this, "Please enter a Gemini API key.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ApiKeyStore.save(this, entered)
+        apiKeyInput.text.clear()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(apiKeyInput.windowToken, 0)
+        apiKeyInput.clearFocus()
+        updateApiKeyUI()
+        updateStatusIndicators()
+        Toast.makeText(
+            this,
+            if (GliderAgentService.isRunning) "Saved. Restart Glider to apply." else "API key saved encrypted.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun clearCustomApiKey() {
+        ApiKeyStore.clear(this)
+        updateApiKeyUI()
+        updateStatusIndicators()
+        Toast.makeText(
+            this,
+            if (ApiKeyStore.hasBuildKey()) "Reverted to built-in key." else "API key removed.",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun showPrimaryPickerDialog(track: ModelManager.Track) {
@@ -1109,11 +1475,8 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Switching Live model to ${chosen.displayName}...", Toast.LENGTH_SHORT).show()
                 } else {
                     val (ok, msg) = ModelManager.setPrimary(this, track, chosen.id, "Manual selection")
-                    if (!ok) {
-                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "Active ${if (track == ModelManager.Track.LIVE) "Live" else "REST"} model: ${chosen.displayName}", Toast.LENGTH_SHORT).show()
-                    }
+                    if (!ok) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    else Toast.makeText(this, "Active ${if (track == ModelManager.Track.LIVE) "Live" else "REST"} model: ${chosen.displayName}", Toast.LENGTH_SHORT).show()
                 }
                 updateModelUI()
                 dialog.dismiss()
@@ -1130,9 +1493,9 @@ class MainActivity : AppCompatActivity() {
         val idInput = EditText(this).apply {
             hint = "e.g. gemini-4-pro"
             isSingleLine = true
-            setTextColor(ink)
+            setTextColor(Color.parseColor("#111111"))
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = roundedBox("#F4F7FC", borderLight, 10)
+            background = flatBox(Color.WHITE, Color.parseColor("#111111"), 2)
         }
         wrap.addView(idInput)
         var chosenTrack = ModelManager.Track.REST
@@ -1148,22 +1511,16 @@ class MainActivity : AppCompatActivity() {
             restBtn.textSize = 11f
             restBtn.typeface = Typeface.DEFAULT_BOLD
             restBtn.gravity = Gravity.CENTER
-            restBtn.setPadding(dp(10), dp(8), dp(10), dp(8))
-            restBtn.setTextColor(if (restSel) Color.WHITE else muted)
-            restBtn.background = GradientDrawable().apply {
-                cornerRadius = dp(9).toFloat()
-                setColor(if (restSel) cobalt else Color.parseColor("#EEF3FA"))
-            }
+            restBtn.setPadding(dp(10), dp(8), dp(10), dp(10))
+            restBtn.setTextColor(if (restSel) Color.WHITE else Color.parseColor("#111111"))
+            restBtn.background = flatBox(if (restSel) cRed else Color.parseColor("#E7DFCC"), Color.parseColor("#111111"), 2)
             liveBtn.text = "Live WS (Audio)"
             liveBtn.textSize = 11f
             liveBtn.typeface = Typeface.DEFAULT_BOLD
             liveBtn.gravity = Gravity.CENTER
-            liveBtn.setPadding(dp(10), dp(8), dp(10), dp(8))
-            liveBtn.setTextColor(if (!restSel) Color.WHITE else muted)
-            liveBtn.background = GradientDrawable().apply {
-                cornerRadius = dp(9).toFloat()
-                setColor(if (!restSel) cobalt else Color.parseColor("#EEF3FA"))
-            }
+            liveBtn.setPadding(dp(10), dp(8), dp(10), dp(10))
+            liveBtn.setTextColor(if (!restSel) Color.WHITE else Color.parseColor("#111111"))
+            liveBtn.background = flatBox(if (!restSel) cRed else Color.parseColor("#E7DFCC"), Color.parseColor("#111111"), 2)
         }
         restBtn.setOnClickListener {
             chosenTrack = ModelManager.Track.REST
@@ -1174,10 +1531,8 @@ class MainActivity : AppCompatActivity() {
             styleTrackBtns()
         }
         styleTrackBtns()
-        trackRow.addView(restBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        trackRow.addView(liveBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = dp(8)
-        })
+        trackRow.addView(restBtn, chipParams(0))
+        trackRow.addView(liveBtn, chipParams(dp(8)))
         wrap.addView(trackRow)
 
         AlertDialog.Builder(this)
@@ -1202,214 +1557,17 @@ class MainActivity : AppCompatActivity() {
         val key = ApiKeyStore.resolve(this)
         if (key.isBlank()) {
             Toast.makeText(this, "Enter your Gemini API key first.", Toast.LENGTH_SHORT).show()
+            switchSlot("keys")
             return
         }
         modelCheckButton.isEnabled = false
-        modelCheckButton.text = "Checking..."
+        modelCheckButton.text = "CHECKING..."
         ModelManager.checkAvailability(key) { ok, msg ->
             modelCheckButton.isEnabled = true
-            modelCheckButton.text = "Check Models"
+            modelCheckButton.text = "CHECK MODELS"
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             if (ok) updateModelUI()
         }
-    }
-
-    private fun updateTaskHistoryUI() {
-        val entries = GliderAgentService.getTaskHistory()
-        val doneCount = entries.count { it.status == "completed" }
-        val failCount = entries.count { it.status == "failed" }
-        val pendCount = entries.count { it.status == "pending" }
-        historySummaryText.text = "✓ $doneCount · ✗ $failCount · ⏳ $pendCount"
-
-        val uCount = GliderAgentService.undoCount()
-        undoLastButton.text = if (uCount > 0) "Undo Last ($uCount)" else "Undo Last"
-
-        val pending = GliderAgentService.getPendingEntry()
-        if (pending != null) {
-            pendingActionId = pending.id
-            historyPendingText.text = "Pending confirmation [${pending.time}]: ${pending.detail.ifBlank { pending.tool }}"
-            historyPendingCard.visibility = View.VISIBLE
-        } else {
-            pendingActionId = -1
-            historyPendingCard.visibility = View.GONE
-        }
-
-        historyListContainer.removeAllViews()
-        if (entries.isEmpty()) {
-            historyListContainer.addView(TextView(this).apply {
-                text = "Completed, failed, and pending actions will appear here with timestamps."
-                textSize = 12f
-                setTextColor(muted)
-                setPadding(0, dp(4), 0, dp(4))
-            })
-            return
-        }
-
-        entries.takeLast(12).asReversed().forEach { entry ->
-            val (badgeColor, badgeBg, statusText) = when (entry.status) {
-                "completed" -> Triple(Color.parseColor("#047857"), "#ECFDF5", "done")
-                "failed" -> Triple(crimson, "#FEF2F2", "failed")
-                "pending" -> Triple(amber, "#FFFBEB", "pending")
-                else -> Triple(muted, "#EEF3FA", entry.status)
-            }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5), 0, dp(5))
-            }
-            row.addView(TextView(this).apply {
-                text = entry.time
-                textSize = 10f
-                typeface = Typeface.MONOSPACE
-                setTextColor(muted)
-                setPadding(0, 0, dp(6), 0)
-            })
-            row.addView(TextView(this).apply {
-                text = statusText
-                textSize = 10f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(badgeColor)
-                setPadding(dp(6), dp(2), dp(6), dp(2))
-                background = roundedBox(badgeBg, badgeColor, 8)
-            })
-            val desc = if (entry.detail.isNotBlank()) "${entry.tool} · ${entry.detail}" else entry.tool
-            row.addView(TextView(this).apply {
-                text = desc
-                textSize = 11f
-                setTextColor(ink)
-                maxLines = 2
-                setPadding(dp(8), 0, 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            historyListContainer.addView(row)
-        }
-    }
-
-    private fun updateSpeedSelector() {
-        val active = prefs.getString("speed_mode", "balanced")
-        speedButtons.forEach { (id, tv) ->
-            if (id == active) {
-                tv.setTextColor(Color.WHITE)
-                tv.background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(cobalt)
-                }
-            } else {
-                tv.setTextColor(muted)
-                tv.background = null
-            }
-        }
-    }
-
-    private fun updateStatusIndicators() {
-        val running = GliderAgentService.isRunning
-        if (running) {
-            heroStatusDot.text = "● Active"
-            heroStatusDot.setTextColor(Color.parseColor("#38BDF8"))
-            startButton.text = "Stop Glider"
-            startButton.background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(crimson, Color.parseColor("#EF4444"))
-            ).apply { cornerRadius = dp(16).toFloat() }
-        } else {
-            heroStatusDot.text = "● Ready"
-            heroStatusDot.setTextColor(Color.parseColor("#34D399"))
-            startButton.text = "Start Glider"
-            startButton.background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(cobalt, electricBlue)
-            ).apply { cornerRadius = dp(16).toFloat() }
-        }
-
-        val accOn = GliderAccessibilityService.instance != null
-        styleStatusPill(accessibilityPill, "Control", accOn)
-
-        val micOn = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        styleStatusPill(micPill, "Mic", micOn)
-
-        val overlayOn = Settings.canDrawOverlays(this)
-        styleStatusPill(overlayPill, "Overlay", overlayOn)
-    }
-
-    private fun styleStatusPill(view: TextView, label: String, active: Boolean) {
-        view.text = if (active) "● $label" else "○ $label"
-        view.setTextColor(if (active) Color.parseColor("#047857") else amber)
-        view.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            setColor(if (active) Color.parseColor("#ECFDF5") else Color.parseColor("#FFFBEB"))
-            setStroke(dp(1), if (active) Color.parseColor("#A7F3D0") else Color.parseColor("#FDE68A"))
-        }
-    }
-
-    private fun makeStatusPill(onClick: () -> Unit): TextView = TextView(this).apply {
-        textSize = 12f
-        typeface = Typeface.DEFAULT_BOLD
-        gravity = Gravity.CENTER
-        setPadding(dp(8), dp(10), dp(8), dp(10))
-        setOnClickListener { onClick() }
-    }
-
-    private fun pillParams(startMargin: Int): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = startMargin
-        }
-
-    private fun updateApiKeyUI() {
-        val customKey = ApiKeyStore.getCustomKey(this)
-        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
-        when {
-            customKey.isNotBlank() -> {
-                apiKeyStatus.text = "● Custom key"
-                apiKeyStatus.setTextColor(emerald)
-                apiKeySubtitle.text = "Encrypted on device (${ApiKeyStore.maskedPreview(customKey)})"
-                apiKeyClearButton.visibility = View.VISIBLE
-                apiKeyClearButton.text = if (buildKey.isNotBlank()) "Use built-in" else "Clear"
-            }
-            buildKey.isNotBlank() -> {
-                apiKeyStatus.text = "● Built-in key"
-                apiKeyStatus.setTextColor(cobalt)
-                apiKeySubtitle.text = "Using default key (${ApiKeyStore.maskedPreview(buildKey)}). Paste below to override."
-                apiKeyClearButton.visibility = View.GONE
-            }
-            else -> {
-                apiKeyStatus.text = "Missing"
-                apiKeyStatus.setTextColor(amber)
-                apiKeySubtitle.text = "Paste your Gemini API key to activate Glider."
-                apiKeyClearButton.visibility = View.GONE
-            }
-        }
-    }
-
-    private fun saveApiKey() {
-        val entered = apiKeyInput.text.toString().trim()
-        if (entered.isBlank()) {
-            Toast.makeText(this, "Please enter a Gemini API key.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        ApiKeyStore.save(this, entered)
-        apiKeyInput.text.clear()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(apiKeyInput.windowToken, 0)
-        apiKeyInput.clearFocus()
-        updateApiKeyUI()
-        Toast.makeText(
-            this,
-            if (GliderAgentService.isRunning) "Saved. Restart Glider to apply." else "API key saved encrypted.",
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    private fun clearCustomApiKey() {
-        ApiKeyStore.clear(this)
-        updateApiKeyUI()
-        Toast.makeText(
-            this,
-            if (ApiKeyStore.hasBuildKey()) "Reverted to built-in key." else "API key removed.",
-            Toast.LENGTH_SHORT
-        ).show()
     }
 
     private fun startBackgroundFlow() {
@@ -1421,23 +1579,19 @@ class MainActivity : AppCompatActivity() {
             updateStatusIndicators()
             return
         }
-
         if (ApiKeyStore.resolve(this).isBlank()) {
-            Toast.makeText(this, "Enter your Gemini API key below to start.", Toast.LENGTH_LONG).show()
-            apiKeyInput.requestFocus()
+            Toast.makeText(this, "Enter your Gemini API key to start.", Toast.LENGTH_LONG).show()
+            switchSlot("keys")
             return
         }
-
         if (!Settings.canDrawOverlays(this)) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
-
         if (GliderAccessibilityService.instance == null) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
-
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -1450,7 +1604,6 @@ class MainActivity : AppCompatActivity() {
             micPermissionLauncher.launch(missing.toTypedArray())
             return
         }
-
         requestScreenCaptureAndGoBackground()
     }
 
@@ -1459,35 +1612,165 @@ class MainActivity : AppCompatActivity() {
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
-    private fun makeCard(): LinearLayout = LinearLayout(this).apply {
+    // ─── Neo-Brutalist UI Factory Helpers ───
+    private fun slotContainer(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(16), dp(18), dp(16))
-        elevation = dp(1).toFloat()
-        background = roundedBox("#FFFFFF", borderLight, 22)
+        setPadding(dp(16), dp(18), dp(16), dp(22))
     }
 
-    private fun roundedBox(fillHex: String, strokeColor: Int, radiusDp: Int): GradientDrawable =
-        GradientDrawable().apply {
-            cornerRadius = dp(radiusDp).toFloat()
-            setColor(Color.parseColor(fillHex))
-            setStroke(dp(1), strokeColor)
+    private fun makeSlotHeader(tag: String, title: String, subtitle: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(makeRibbon(tag, -2f))
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            textSize = 22f
+            letterSpacing = 0.04f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cInk)
+            setPadding(0, dp(10), 0, dp(3))
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = subtitle
+            textSize = 12f
+            setTextColor(cMuted)
+        })
+    }
+
+    private fun makeRibbon(label: String, angle: Float): TextView = TextView(this).apply {
+        text = label
+        textSize = 10f
+        letterSpacing = 0.12f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.WHITE)
+        setPadding(dp(10), dp(4), dp(12), dp(6))
+        rotation = angle
+        background = hardBox(cRed, cBorder, cShadow, 2, 3)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun makeCard(fillColor: Int): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(13), dp(16), dp(16))
+        background = hardBox(fillColor, cBorder, cShadow, 2, 4)
+    }
+
+    private fun makeFieldTitle(textStr: String): TextView = TextView(this).apply {
+        text = textStr
+        textSize = 11f
+        letterSpacing = 0.08f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(cInk)
+    }
+
+    private fun makeHeaderIconBtn(symbol: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = symbol
+        textSize = 16f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(cInk)
+        layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+        background = hardBox(cInputBg, cBorder, cShadow, 2, 2)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeActionButton(label: String, primary: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 11f
+        letterSpacing = 0.06f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(if (primary) Color.WHITE else cInk)
+        setPadding(dp(14), dp(9), dp(16), dp(11))
+        background = hardBox(if (primary) cRed else cInputBg, cBorder, cShadow, 2, 3)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeSmallIconButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(cInk)
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(12), dp(7))
+        background = hardBox(cBand, cBorder, cShadow, 2, 2)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makePickerButton(onClick: () -> Unit): TextView = TextView(this).apply {
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(cInk)
+        setPadding(dp(12), dp(10), dp(14), dp(12))
+        background = hardBox(cInputBg, cBorder, cShadow, 2, 3)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeChipTile(onClick: () -> Unit): TextView = TextView(this).apply {
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(11), dp(12), dp(13))
+        setOnClickListener { onClick() }
+    }
+
+    private fun styleChipTile(view: TextView, label: String, active: Boolean) {
+        view.text = if (active) "●  $label" else "○  $label"
+        view.setTextColor(if (active) cGreen else cRed)
+        view.background = hardBox(if (active) cInputBg else cRedSoftBg, cBorder, cShadow, 2, 3)
+    }
+
+    private fun makeQuickSlotCard(tag: String, desc: String, onClick: () -> Unit): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(dp(8), dp(12), dp(10), dp(14))
+        background = hardBox(cInputBg, cBorder, cShadow, 2, 3)
+        setOnClickListener { onClick() }
+        addView(TextView(this@MainActivity).apply {
+            text = "$tag →"
+            textSize = 11f
+            letterSpacing = 0.06f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cRed)
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = desc
+            textSize = 10f
+            gravity = Gravity.CENTER
+            setTextColor(cInk)
+            setPadding(0, dp(4), 0, 0)
+        })
+    }
+
+    private fun makeStatBox(value: String, label: String, bg: Int, fg: Int): TextView = TextView(this).apply {
+        text = "$value\n$label"
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(fg)
+        setPadding(dp(8), dp(10), dp(10), dp(12))
+        background = hardBox(bg, cBorder, cShadow, 2, 3)
+    }
+
+    private fun makeSwitchRow(titleText: String, descText: String, initial: Boolean, onToggle: (Boolean) -> Unit): LinearLayout {
+        val sw = Switch(this).apply {
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
         }
-
-    private fun divider(): View = View(this).apply {
-        setBackgroundColor(Color.parseColor("#EEF3FA"))
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        return makeBoundSwitchRow(titleText, descText, sw)
     }
 
-    private fun makeSwitchRow(
-        titleText: String,
-        descText: String,
-        initial: Boolean,
-        onToggle: (Boolean) -> Unit,
-    ): LinearLayout {
+    private fun makeBoundSwitchRow(titleText: String, descText: String, sw: Switch): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(0, dp(8), 0, dp(8))
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1495,22 +1778,85 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(TextView(this).apply {
             text = titleText
-            textSize = 15f
+            textSize = 12f
+            letterSpacing = 0.03f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ink)
+            setTextColor(cInk)
         })
         col.addView(TextView(this).apply {
             text = descText
-            textSize = 12f
-            setTextColor(muted)
+            textSize = 11f
+            setTextColor(cMuted)
         })
         row.addView(col)
-        row.addView(Switch(this).apply {
-            isChecked = initial
-            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
-        })
+        row.addView(sw)
         return row
     }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(cBorder)
+        alpha = 0.22f
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+    }
+
+    private fun hardBox(fillColor: Int, borderColor: Int, shadowColor: Int, borderDp: Int, shadowDp: Int): LayerDrawable {
+        val sh = dp(shadowDp)
+        val shadow = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(shadowColor)
+            cornerRadius = dp(1).toFloat()
+        }
+        val face = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fillColor)
+            setStroke(dp(borderDp), borderColor)
+            cornerRadius = dp(1).toFloat()
+        }
+        return LayerDrawable(arrayOf(shadow, face)).apply {
+            setLayerInset(0, sh, sh, 0, 0)
+            setLayerInset(1, 0, 0, sh, sh)
+        }
+    }
+
+    private fun flatBox(fillColor: Int, borderColor: Int, borderDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fillColor)
+            setStroke(dp(borderDp), borderColor)
+            cornerRadius = dp(1).toFloat()
+        }
+
+    private fun bottomBorderBox(fillColor: Int, borderColor: Int, borderDp: Int): LayerDrawable {
+        val line = GradientDrawable().apply { setColor(borderColor) }
+        val face = GradientDrawable().apply { setColor(fillColor) }
+        return LayerDrawable(arrayOf(line, face)).apply {
+            setLayerInset(0, 0, 0, 0, 0)
+            setLayerInset(1, 0, 0, 0, dp(borderDp))
+        }
+    }
+
+    private fun topBorderBox(fillColor: Int, borderColor: Int, borderDp: Int): LayerDrawable {
+        val line = GradientDrawable().apply { setColor(borderColor) }
+        val face = GradientDrawable().apply { setColor(fillColor) }
+        return LayerDrawable(arrayOf(line, face)).apply {
+            setLayerInset(0, 0, 0, 0, 0)
+            setLayerInset(1, 0, dp(borderDp), 0, 0)
+        }
+    }
+
+    private fun topBottomBorderBox(fillColor: Int, borderColor: Int, borderDp: Int): LayerDrawable {
+        val line = GradientDrawable().apply { setColor(borderColor) }
+        val face = GradientDrawable().apply { setColor(fillColor) }
+        return LayerDrawable(arrayOf(line, face)).apply {
+            setLayerInset(0, 0, 0, 0, 0)
+            setLayerInset(1, 0, dp(borderDp), 0, dp(borderDp))
+        }
+    }
+
+    private fun chipParams(startMargin: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = startMargin
+        }
 
     private fun spacedParams(topMargin: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
@@ -1519,4 +1865,63 @@ class MainActivity : AppCompatActivity() {
         ).apply { setMargins(0, topMargin, 0, 0) }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** Subtle halftone comic-paper dot pattern background matching reference design. */
+    private class HalftoneDrawable(private val bgColor: Int, private val dotColor: Int) : Drawable() {
+        private val bgPaint = Paint().apply { color = bgColor; style = Paint.Style.FILL }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dotColor; style = Paint.Style.FILL }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            canvas.drawRect(b, bgPaint)
+            val step = 36f
+            var y = b.top + step * 0.5f
+            var row = 0
+            while (y < b.bottom) {
+                var x = b.left + if (row % 2 == 0) step * 0.5f else step
+                while (x < b.right) {
+                    canvas.drawCircle(x, y, 2.2f, dotPaint)
+                    x += step
+                }
+                y += step
+                row++
+            }
+        }
+        override fun setAlpha(alpha: Int) { dotPaint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { dotPaint.colorFilter = cf }
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
+    }
+
+    /** Diagonal hazard-gold striped alert banner echoing the top banner in the reference image. */
+    private class HazardStripeDrawable(
+        private val baseColor: Int,
+        private val stripeColor: Int,
+        private val borderColor: Int,
+    ) : Drawable() {
+        private val basePaint = Paint().apply { color = baseColor; style = Paint.Style.FILL }
+        private val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = stripeColor; style = Paint.Style.FILL }
+        private val borderPaint = Paint().apply { color = borderColor; style = Paint.Style.FILL }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val w = b.width().toFloat()
+            val h = b.height().toFloat()
+            canvas.drawRect(b, basePaint)
+            val stripeW = 28f
+            var x = -h
+            while (x < w + h) {
+                val p = Path().apply {
+                    moveTo(b.left + x, b.bottom.toFloat())
+                    lineTo(b.left + x + stripeW, b.bottom.toFloat())
+                    lineTo(b.left + x + stripeW + h, b.top.toFloat())
+                    lineTo(b.left + x + h, b.top.toFloat())
+                    close()
+                }
+                canvas.drawPath(p, stripePaint)
+                x += stripeW * 2.2f
+            }
+            canvas.drawRect(b.left.toFloat(), b.bottom - 6f, b.right.toFloat(), b.bottom.toFloat(), borderPaint)
+        }
+        override fun setAlpha(alpha: Int) { stripePaint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { stripePaint.colorFilter = cf }
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
+    }
 }

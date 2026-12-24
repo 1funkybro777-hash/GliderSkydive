@@ -99,6 +99,7 @@ class GliderAgentService : Service() {
         const val EXTRA_TEXT_COMMAND = "text_command"
         const val EXTRA_PENDING_ID = "pending_id"
         const val EXTRA_MODEL_ID = "model_id"
+        const val EXTRA_SCREEN_QUALITY = "screen_quality"
 
         private const val CHANNEL_ID = "glider_live_channel"
         private const val NOTIF_ID = 1001
@@ -195,6 +196,7 @@ class GliderAgentService : Service() {
     private var teachingMode = false
     private var confirmSensitive = true
     private var speedMode = "balanced"
+    private var screenQuality = "auto"
     private var customInstructions = ""
 
     private var overlay: GliderOverlayManager? = null
@@ -435,6 +437,7 @@ class GliderAgentService : Service() {
                 teachingMode = intent.getBooleanExtra(EXTRA_TEACHING_MODE, false)
                 confirmSensitive = intent.getBooleanExtra(EXTRA_CONFIRM_SENSITIVE, true)
                 speedMode = intent.getStringExtra(EXTRA_SPEED_MODE) ?: "balanced"
+                screenQuality = intent.getStringExtra(EXTRA_SCREEN_QUALITY) ?: "auto"
                 customInstructions = intent.getStringExtra(EXTRA_CUSTOM_INSTRUCTIONS) ?: ""
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1146,8 +1149,12 @@ class GliderAgentService : Service() {
         val projection = mpm.getMediaProjection(resultCode, data) ?: return
         mediaProjection = projection
 
-        // Lightweight & crisp 720px capture (RAM-only, adapts JPEG quality 56..80 to OkHttp queue backpressure).
-        val scaledW = 720
+        // Full adaptive capture (RAM-only; adapts JPEG quality 56..86 to OkHttp queue backpressure).
+        val scaledW = when (screenQuality.lowercase()) {
+            "native" -> screenW.coerceIn(720, 1440)
+            "720" -> 720
+            else -> screenW.coerceIn(720, 1080)
+        }
         val scaledH = (scaledW.toFloat() * screenH / screenW).toInt().coerceAtLeast(1)
         val reader = ImageReader.newInstance(scaledW, scaledH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -1168,7 +1175,7 @@ class GliderAgentService : Service() {
                         return@setOnImageAvailableListener // skip stale frame while network catches up
                     }
                     queued > 32_000L -> adaptiveQuality = 64
-                    queued < 8_000L -> adaptiveQuality = minOf(80, adaptiveQuality + 2)
+                    queued < 8_000L -> adaptiveQuality = minOf(86, adaptiveQuality + 2)
                 }
                 val baseGap = when {
                     adaptiveQuality <= 60 -> 1350L

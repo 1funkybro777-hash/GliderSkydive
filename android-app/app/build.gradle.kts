@@ -31,6 +31,30 @@ android {
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("RELEASE_KEYSTORE_PATH")
+        val ksPass = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+        val kAlias = System.getenv("RELEASE_KEY_ALIAS")
+        val kPass = System.getenv("RELEASE_KEY_PASSWORD")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists() && !ksPass.isNullOrBlank() && !kAlias.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = if (!kPass.isNullOrBlank()) kPass else ksPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
+    }
+
     buildFeatures {
         buildConfig = true
         viewBinding = true
