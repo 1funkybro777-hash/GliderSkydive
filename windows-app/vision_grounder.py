@@ -24,7 +24,7 @@ from PIL import Image
 
 from model_manager import MODEL_MANAGER, rest_thinking_config
 
-GROUNDING_MODELS = ("gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+GROUNDING_MODELS = ("gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash")
 
 
 def _img_to_jpeg_b64(img: Image.Image, max_width: int = 1280, quality: int = 84) -> str:
@@ -167,13 +167,13 @@ def locate_target(
     api_key: str,
     full_img: Image.Image,
     description: str,
-    max_iterations: int = 3,
+    max_iterations: int = 2,
     crop_ratio: float = 0.55,
 ) -> Tuple[Optional[int], Optional[int], str, Optional[str]]:
     """
     Finds the exact physical pixel center (px, py) of a described UI target
-    using native-res grounding + zero-retraining Iterative Narrowing crop-and-zoom
-    for small/crowded icons (up to 61% relative ScreenSpot gain per PDF guide).
+    using fast single-pass grounding (`gemini-3.5-flash-lite`) + 1 zoom-crop
+    refinement pass ONLY for tiny icons (<52x38 px).
     Returns (px, py, label, error).
     """
     desc = description.strip()
@@ -192,7 +192,7 @@ def locate_target(
     )
 
     b64_p1 = _img_to_jpeg_b64(full_img, max_width=1280, quality=84)
-    parsed, info = _call_grounding_json(api_key, b64_p1, prompt_p1, timeout=8.5)
+    parsed, info = _call_grounding_json(api_key, b64_p1, prompt_p1, timeout=6.0)
     if parsed is None:
         return None, None, "", info
 
@@ -213,15 +213,9 @@ def locate_target(
     cx = (left + right) * 0.5
     cy = (top + bottom) * 0.5
 
-    # Iterative Narrowing (zero retraining):
-    # - Large buttons/thumbnails (>96x64 px): 1 fast pass is already razor-sharp.
-    # - Medium/small toolbar icons (<96x64 px): 1 zoom refinement round.
-    # - Microscopic icons (<44x32 px): up to 2 progressive zoom rounds.
-    extra_rounds = 0
-    if bw < 44 or bh < 32:
-        extra_rounds = max(0, min(2, int(max_iterations) - 1))
-    elif bw < 96 or bh < 64:
-        extra_rounds = max(0, min(1, int(max_iterations) - 1))
+    # Only run 1 extra zoom pass for truly tiny icons (<52x38 px) so normal
+    # buttons/menus/thumbnails stay sub-second.
+    extra_rounds = 1 if (bw < 52 or bh < 38) and max_iterations >= 2 else 0
 
     win_w = max(240.0, bw * 5.2)
     win_h = max(180.0, bh * 5.2)
@@ -254,7 +248,7 @@ def locate_target(
             "(0..1000 normalized to THIS crop)."
         )
         b64_z = _img_to_jpeg_b64(crop, max_width=920, quality=88)
-        parsed_z, _ = _call_grounding_json(api_key, b64_z, prompt_zoom, timeout=5.5)
+        parsed_z, _ = _call_grounding_json(api_key, b64_z, prompt_zoom, timeout=4.5)
         if parsed_z is None:
             break
         box_z = _extract_box(parsed_z)

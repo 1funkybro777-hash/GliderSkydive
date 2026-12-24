@@ -94,6 +94,8 @@ class GeminiLiveClient(
     private var isIdle = true
     @Volatile
     private var inFlightTools = 0
+    @Volatile
+    private var sessionResumptionHandle: String? = null
 
     private val autoReturnRunnable = object : Runnable {
         override fun run() {
@@ -597,11 +599,19 @@ class GeminiLiveClient(
             genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
         }
 
+        val resumeObj = JSONObject()
+        val handle = sessionResumptionHandle
+        if (!handle.isNullOrBlank()) {
+            resumeObj.put("handle", handle)
+        }
+
         return JSONObject().put(
             "setup",
             JSONObject()
                 .put("model", model)
                 .put("generationConfig", genConfig)
+                .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+                .put("sessionResumption", resumeObj)
                 .put(
                     "systemInstruction",
                     JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
@@ -732,6 +742,13 @@ class GeminiLiveClient(
                 )
             }
             return
+        }
+
+        json.optJSONObject("sessionResumptionUpdate")?.let { upd ->
+            val newHandle = upd.optString("newHandle", "")
+            if (upd.optBoolean("resumable", false) && newHandle.isNotBlank()) {
+                sessionResumptionHandle = newHandle
+            }
         }
 
         if (json.has("setupComplete")) {

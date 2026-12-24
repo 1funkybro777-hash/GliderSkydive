@@ -24,8 +24,8 @@ android {
         applicationId = "com.glider.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (project.findProperty("gliderVersionCode") as? String)?.toIntOrNull() ?: 120
+        versionName = (project.findProperty("gliderVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.2.0"
 
         // Inject Gemini API key at build time (never hardcoded in source)
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")

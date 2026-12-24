@@ -15,7 +15,7 @@ import requests
 from model_manager import MODEL_MANAGER, rest_thinking_config
 from shape_math import Stroke
 
-MODELS = ("gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+MODELS = ("gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash")
 
 
 def generate_complex_strokes(
@@ -57,7 +57,7 @@ def generate_complex_strokes(
         }
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={encoded_key}"
-            resp = requests.post(url, json=body, timeout=12)
+            resp = requests.post(url, json=body, timeout=8.5)
             if not resp.ok:
                 kind, reason = MODEL_MANAGER.mark_error("rest", model, resp.status_code, resp.text[:200])
                 last_error = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"

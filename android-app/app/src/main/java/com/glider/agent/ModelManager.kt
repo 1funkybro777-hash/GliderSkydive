@@ -62,8 +62,8 @@ object ModelManager {
 
     const val DEFAULT_LIVE_PRIMARY = "gemini-4-live"
     val DEFAULT_LIVE_FALLBACKS = listOf("gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview")
-    const val DEFAULT_REST_PRIMARY = "gemini-helium"
-    val DEFAULT_REST_FALLBACKS = listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+    const val DEFAULT_REST_PRIMARY = "gemini-3.5-flash-lite"
+    val DEFAULT_REST_FALLBACKS = listOf("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash")
 
     val BUILTIN_LIVE_MODELS: List<ModelSpec> = listOf(
         ModelSpec(

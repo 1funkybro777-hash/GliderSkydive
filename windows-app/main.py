@@ -1244,7 +1244,23 @@ class GliderMainWindow(QMainWindow):
         except Exception:
             plug_txt = "SmoothDraw · VectorText · System · Files"
         il.addWidget(QLabel(f"Plugins: {plug_txt}"))
-        footer = QLabel("Powered by Gemini Live + Helium/Hydrogen REST")
+        try:
+            from updater import APP_VERSION
+            ver_txt = f"v{APP_VERSION}"
+        except Exception:
+            ver_txt = "v1.2.0"
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        self._ver_lbl = QLabel(f"Version: {ver_txt}  ·  Offline Fast-Path ON")
+        self._ver_lbl.setObjectName("footer")
+        upd_btn = QPushButton("Check for Updates")
+        upd_btn.setObjectName("ghostBtn")
+        upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        upd_btn.clicked.connect(self._on_check_updates)
+        upd_row.addWidget(self._ver_lbl, 1)
+        upd_row.addWidget(upd_btn)
+        il.addLayout(upd_row)
+        footer = QLabel("Powered by Gemini Live + Fast Flash-Lite REST")
         footer.setObjectName("footer")
         il.addWidget(footer)
         self._track_shadow(info_card, 3)
@@ -1918,9 +1934,62 @@ class GliderMainWindow(QMainWindow):
         text = self._cmd_input.text().strip()
         if not text:
             return
+        # Zero-latency local/offline fast-path (10–50ms, works even without internet or active WS!)
+        try:
+            from offline_router import try_execute_local
+            actions_obj = self._agent.actions if self._agent is not None else DesktopActions(self._current_speed())
+            clear_cb = self._overlay.clear_shapes if self._agent is not None else None
+            local = try_execute_local(text, actions_obj, on_clear_drawings=clear_cb)
+            if local and local.get("handled"):
+                summary = str(local.get("summary", "Done"))
+                self._append_log(write_log(f"FAST-PATH ({'OFFLINE' if local.get('offline') else 'DIRECT'}): {text} -> {summary}"))
+                if self._agent and self._agent.is_running:
+                    self._overlay.set_bubble(summary[:28])
+                self._cmd_input.clear()
+                return
+        except Exception:
+            pass
         if self._agent and self._agent.is_running:
             self._agent.send_text(text)
             self._cmd_input.clear()
+
+    def _on_check_updates(self) -> None:
+        self._ver_lbl.setText("Checking GitHub Releases...")
+        QApplication.processEvents()
+        try:
+            from updater import APP_VERSION, check_for_update, download_and_install_update
+            info, err = check_for_update()
+            if err:
+                self._ver_lbl.setText(f"Version: v{APP_VERSION}")
+                QMessageBox.information(self, "Glider Updates", err)
+                return
+            if info is None:
+                self._ver_lbl.setText(f"Version: v{APP_VERSION} (Up to date)")
+                QMessageBox.information(self, "Glider Updates", f"You are already on the latest version (v{APP_VERSION}).")
+                return
+            ver = info.get("version", "new")
+            ans = QMessageBox.question(
+                self,
+                "Update Available",
+                f"Glider v{ver} is available!\n\n{info.get('notes', '')}\n\nDownload and update in place now?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self._ver_lbl.setText(f"Version: v{APP_VERSION} (v{ver} available)")
+                return
+            self._ver_lbl.setText(f"Downloading v{ver}...")
+            QApplication.processEvents()
+            ok, msg = download_and_install_update(
+                info,
+                on_progress=lambda p: (self._ver_lbl.setText(f"Downloading v{ver}... {p}%"), QApplication.processEvents()),
+            )
+            if ok:
+                QMessageBox.information(self, "Installing Update", msg)
+                self._quit_app()
+            else:
+                self._ver_lbl.setText(f"Version: v{APP_VERSION}")
+                QMessageBox.warning(self, "Update Failed", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "Update Error", str(exc))
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         # While active, closing the window minimizes to the Windows taskbar tray (Skydive behavior).

@@ -162,8 +162,8 @@ BUILTIN_REST_MODELS: Tuple[ModelSpec, ...] = (
 
 DEFAULT_LIVE_PRIMARY = "gemini-4-live"
 DEFAULT_LIVE_FALLBACKS = ["gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview"]
-DEFAULT_REST_PRIMARY = "gemini-helium"
-DEFAULT_REST_FALLBACKS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
+DEFAULT_REST_PRIMARY = "gemini-3.5-flash-lite"
+DEFAULT_REST_FALLBACKS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]
 
 
 def normalize_model_id(raw: str) -> str:

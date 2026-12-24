@@ -281,3 +281,13 @@ Kept intentionally **lightweight** for mobile RAM, battery, and cellular data:
   - Windows writes timestamped session events (model switches, `GROUND HIT`/`MISS`, `YIELD`, adaptive quality changes, errors) to `%APPDATA%/Glider/glider.log` (capped at 512 KB, accessible via **Open Log**).
   - Android surfaces connection/tool failures via bubble status and Logcat tags (`GliderLive`, `GliderGrounder`, `GliderPlanner`).
   - Failed `click_target` calls return real `error` strings (`target_not_found`, HTTP status) or `screenChanged: false` so the agent retries accurately instead of claiming success.
+
+---
+
+## 8. v1.2 Low-Latency, Offline Fast-Path & In-App Auto-Updater
+
+- **Live API session longevity & audio**: Both clients enable `contextWindowCompression: { slidingWindow: {} }` (preventing the 2-minute audio+video session cutoff) and `sessionResumption` (`{}` / `{"handle": token}` — compatible with both `gemini-4-live` and `gemini-live-1`), with **30 ms** PCM mic chunks (`480` samples / `960` bytes @ 16 kHz).
+- **Single-pass fast REST defaults**: `DEFAULT_REST_PRIMARY` is **`gemini-3.5-flash-lite`** on both Windows and Android (with `gemini-helium`, `gemini-4-hydrogen`, `gemini-3.8-flash` fallbacks). `critique_drawing` defaults to `false`, and Android critique waits on a fresh `frameSeq` (`waitForFreshFrame`) so it never critiques a pre-draw screenshot.
+- **Offline Fast-Path Command Router** (`windows-app/offline_router.py`, `android-app/.../OfflineCommandRouter.kt`): Executes common actions locally in ~10–50 ms with zero API round-trips (volume, brightness, media, torch, home/back, window snap, safe math, system status, direct YouTube search, app launch, clear drawings) even when Live mode is stopped.
+- **In-App Auto-Updater** (`windows-app/updater.py`, `android-app/.../UpdateChecker.kt`, `.github/workflows/release.yml`): Fetches `releases/download/latest/version.json`, verifies **SHA-256**, and upgrades in place (Android `FileProvider` + `REQUEST_INSTALL_PACKAGES`; Windows detached `apply_update.bat`). Android in-place upgrades require the same signing keystore across releases (`RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD` GitHub Secrets).
+

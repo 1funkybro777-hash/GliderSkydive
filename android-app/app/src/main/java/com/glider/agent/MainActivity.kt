@@ -467,11 +467,11 @@ class MainActivity : AppCompatActivity() {
         }
         heroBlock.addView(secondaryHomeBtn, spacedParams(dp(12)))
 
-        // Mid-session live command box (only shown while active)
+        // Always-available command box (instant offline commands + mid-session live chat)
         quickTextCard = makeCard(cSurface).apply {
-            visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
+            visibility = View.VISIBLE
             addView(TextView(this@MainActivity).apply {
-                text = "SEND LIVE COMMAND"
+                text = "QUICK COMMAND (OFFLINE + LIVE)"
                 textSize = 11f
                 letterSpacing = 0.08f
                 typeface = Typeface.DEFAULT_BOLD
@@ -483,7 +483,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             quickTextInput = EditText(this@MainActivity).apply {
-                hint = "Type instead of speaking..."
+                hint = "open youtube, volume 50%, torch on, calc 12*8..."
                 setHintTextColor(cMuted)
                 setTextColor(cInk)
                 textSize = 13f
@@ -503,13 +503,22 @@ class MainActivity : AppCompatActivity() {
                 background = hardBox(cRed, cBorder, cShadow, 2, 2)
                 setOnClickListener {
                     val cmd = quickTextInput.text.toString().trim()
-                    if (cmd.isNotEmpty() && GliderAgentService.isRunning) {
+                    if (cmd.isEmpty()) return@setOnClickListener
+                    val local = OfflineCommandRouter.tryExecute(this@MainActivity, cmd)
+                    if (local != null && local.handled) {
+                        quickTextInput.text.clear()
+                        Toast.makeText(this@MainActivity, local.summary, Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    if (GliderAgentService.isRunning) {
                         startService(Intent(this@MainActivity, GliderAgentService::class.java).apply {
                             action = GliderAgentService.ACTION_SEND_TEXT
                             putExtra(GliderAgentService.EXTRA_TEXT_COMMAND, cmd)
                         })
                         quickTextInput.text.clear()
                         Toast.makeText(this@MainActivity, "Sent to Glider", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Start Glider for full AI commands (offline commands work anytime).", Toast.LENGTH_SHORT).show()
                     }
                 }
             }, LinearLayout.LayoutParams(
@@ -522,7 +531,7 @@ class MainActivity : AppCompatActivity() {
 
         // Inline credibility / capability line (echoing stars line in reference)
         heroBlock.addView(TextView(this).apply {
-            text = "★  Gemini Live WS  ·  Helium & Hydrogen REST  ·  RAM-Only"
+            text = "★  Gemini Live  ·  Fast Flash-Lite  ·  Offline + Zero-Storage"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(cMuted)
@@ -606,7 +615,7 @@ class MainActivity : AppCompatActivity() {
         toggleCard.addView(divider())
         toggleCard.addView(makeSwitchRow(
             "LIVE SCREEN VISION",
-            "Adaptive RAM-only capture stream.",
+            "Live screen stream (never saved to storage).",
             prefs.getBoolean("share_screen", true)
         ) { checked -> prefs.edit().putBoolean("share_screen", checked).apply() })
         toggleCard.addView(divider())
@@ -1054,9 +1063,45 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cInk)
             setPadding(0, dp(6), 0, dp(10))
         })
-        infoCard.addView(makeActionButton("OPEN GITHUB REPO →", false) {
+        val infoBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        var checkUpdateBtn: TextView? = null
+        checkUpdateBtn = makeActionButton("CHECK FOR UPDATES ↻", true) {
+            checkUpdateBtn?.isEnabled = false
+            checkUpdateBtn?.text = "CHECKING..."
+            Thread {
+                val (info, err) = UpdateChecker.checkForUpdate()
+                runOnUiThread {
+                    checkUpdateBtn?.isEnabled = true
+                    checkUpdateBtn?.text = "CHECK FOR UPDATES ↻"
+                    when {
+                        err != null -> Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                        info == null -> Toast.makeText(this, "You're on the latest version (v${BuildConfig.VERSION_NAME}).", Toast.LENGTH_SHORT).show()
+                        else -> AlertDialog.Builder(this)
+                            .setTitle("Update Available: v${info.version}")
+                            .setMessage(info.notes.ifBlank { "A newer Glider APK is ready. Install over the current app to update in place." })
+                            .setPositiveButton("UPDATE NOW") { _, _ ->
+                                Toast.makeText(this, "Downloading Glider v${info.version}...", Toast.LENGTH_SHORT).show()
+                                Thread {
+                                    val (_, msg) = UpdateChecker.downloadAndPromptInstall(this, info)
+                                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                                }.start()
+                            }
+                            .setNegativeButton("LATER", null)
+                            .show()
+                    }
+                }
+            }.start()
+        }
+        infoBtnRow.addView(checkUpdateBtn)
+        infoBtnRow.addView(makeActionButton("GITHUB →", false) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/1funkybro777-hash/GliderSkydive")))
-        })
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(10) })
+        infoCard.addView(infoBtnRow)
         wrap.addView(infoCard, spacedParams(dp(14)))
         return wrap
     }
@@ -1075,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
         updateQualitySelector()
         updateModelUI()
         updateTaskHistoryUI()
-        quickTextCard.visibility = if (GliderAgentService.isRunning) View.VISIBLE else View.GONE
+        quickTextCard.visibility = View.VISIBLE
     }
 
     private fun switchSlot(slot: String) {
@@ -1693,7 +1738,7 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, GliderAgentService::class.java).apply {
                 action = GliderAgentService.ACTION_STOP
             })
-            quickTextCard.visibility = View.GONE
+            quickTextCard.visibility = View.VISIBLE
             updateStatusIndicators()
             return
         }

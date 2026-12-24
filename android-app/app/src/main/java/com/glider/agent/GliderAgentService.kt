@@ -230,6 +230,8 @@ class GliderAgentService : Service() {
     @Volatile
     private var framesSkipped = 0
     @Volatile
+    private var frameSeq = 0L
+    @Volatile
     private var totalActions = 0
     @Volatile
     private var failedActions = 0
@@ -409,9 +411,14 @@ class GliderAgentService : Service() {
             }
             ACTION_SEND_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT_COMMAND)?.trim().orEmpty()
-                if (isRunning && text.isNotEmpty()) {
-                    geminiClient?.sendTextMessage(text)
-                    overlay?.showBubble("Sent: ${text.take(22)}")
+                if (text.isNotEmpty()) {
+                    val local = OfflineCommandRouter.tryExecute(this, text)
+                    if (local != null && local.handled) {
+                        overlay?.showBubble(local.summary.take(24))
+                    } else if (isRunning) {
+                        geminiClient?.sendTextMessage(text)
+                        overlay?.showBubble("Sent: ${text.take(22)}")
+                    }
                 }
             }
             ACTION_SWITCH_MODEL -> {
@@ -1006,19 +1013,19 @@ class GliderAgentService : Service() {
                     }
                 }
                 "draw_touch" -> {
+                    val seqBefore = frameSeq
                     val sigBefore = lastFrameSig?.copyOf()
                     val beforeJpeg = latestJpegBytes
                     handleDrawTouch(acc, args, response)
                     forceNextFrame = true
-                    try { Thread.sleep(280L) } catch (_: InterruptedException) {}
+                    val afterJpeg = waitForFreshFrame(seqBefore, 650L)
                     sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
-                    val afterJpeg = latestJpegBytes
-                    if (beforeJpeg != null && afterJpeg != null) {
+                    if (beforeJpeg != null && afterJpeg != null && afterJpeg !== beforeJpeg) {
                         val diffPct = GeminiPlannerClient.captureDiffPercent(beforeJpeg, afterJpeg)
                         response.put("diffPct", diffPct)
                         if (diffPct >= 0.8) response.put("screenChanged", true)
                     }
-                    if (!sensitive && args.optBoolean("critique", true) && afterJpeg != null) {
+                    if (!sensitive && args.optBoolean("critique", false) && afterJpeg != null) {
                         val subj = args.optString("shape", "").trim().ifEmpty { "vector SVG artwork" }
                         sketchClient?.critiqueDrawing(afterJpeg, subj)?.let { cr ->
                             response.put("looksGood", cr.looksGood)
@@ -1037,14 +1044,14 @@ class GliderAgentService : Service() {
                     }
                 }
                 "draw_text" -> {
+                    val seqBefore = frameSeq
                     val sigBefore = lastFrameSig?.copyOf()
                     val beforeJpeg = latestJpegBytes
                     handleDrawText(acc, args, response)
                     forceNextFrame = true
-                    try { Thread.sleep(280L) } catch (_: InterruptedException) {}
+                    val afterJpeg = waitForFreshFrame(seqBefore, 650L)
                     sigChanged(sigBefore)?.let { response.put("screenChanged", it) }
-                    val afterJpeg = latestJpegBytes
-                    if (beforeJpeg != null && afterJpeg != null) {
+                    if (beforeJpeg != null && afterJpeg != null && afterJpeg !== beforeJpeg) {
                         val diffPct = GeminiPlannerClient.captureDiffPercent(beforeJpeg, afterJpeg)
                         response.put("diffPct", diffPct)
                         if (diffPct >= 0.8) response.put("screenChanged", true)
@@ -1332,6 +1339,7 @@ class GliderAgentService : Service() {
                 cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality, out)
                 val bytes = out.toByteArray()
                 latestJpegBytes = bytes
+                frameSeq++
                 geminiClient?.sendScreenFrameJpeg(bytes)
                 cropped.recycle()
                 bitmap.recycle()
@@ -1366,6 +1374,14 @@ class GliderAgentService : Service() {
         )
     }
 
+    private fun waitForFreshFrame(seqBefore: Long, timeoutMs: Long = 650L): ByteArray? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (isRunning && frameSeq <= seqBefore && System.currentTimeMillis() < deadline) {
+            try { Thread.sleep(45L) } catch (_: InterruptedException) { break }
+        }
+        return latestJpegBytes
+    }
+
     @SuppressLint("MissingPermission")
     private fun startMicCapture16k() {
         val sampleRate = 16000
@@ -1379,14 +1395,14 @@ class GliderAgentService : Service() {
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minBuf, 3200)
+            maxOf(minBuf, 2560)
         )
         audioRecord = record
         record.startRecording()
 
         micThread = Thread {
-            // 50ms chunks (1600 bytes @ 16 kHz mono int16) for snappy voice turns
-            val buffer = ByteArray(1600)
+            // 30ms chunks (960 bytes @ 16 kHz mono int16) per Google Live API best practices
+            val buffer = ByteArray(960)
             while (isRunning && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0 && !micMuted) {

@@ -158,6 +158,7 @@ def build_setup_payload(
     speed_mode: str,
     custom_instructions: str,
     confirm_sensitive: bool = True,
+    resumption_handle: str = "",
 ) -> Dict[str, Any]:
     point_item = {
         "type": "OBJECT",
@@ -416,6 +417,8 @@ def build_setup_payload(
         "setup": {
             "model": model,
             "generationConfig": gen_config,
+            "contextWindowCompression": {"slidingWindow": {}},
+            "sessionResumption": {"handle": resumption_handle} if resumption_handle else {},
             "systemInstruction": {"parts": [{"text": system_text}]},
             "tools": [{"functionDeclarations": tools}],
         }
@@ -492,6 +495,7 @@ class GliderLiveAgent(QObject):
         self._resp_ms = 0
         self._last_prompt_t = 0.0
         self._reconnects = 0
+        self._resumption_handle = ""
         self._last_sent_img = None
         self._last_sent_t = 0.0
         self._history_lock = threading.Lock()
@@ -969,6 +973,7 @@ class GliderLiveAgent(QObject):
                     speed_mode=self.speed_mode,
                     custom_instructions=self.custom_instructions,
                     confirm_sensitive=self.confirm_sensitive,
+                    resumption_handle=self._resumption_handle,
                 )
                 await self._send_json(ws, setup_payload)
 
@@ -1102,6 +1107,11 @@ class GliderLiveAgent(QObject):
                 msg = json.loads(text)
             except Exception:
                 continue
+
+            if "sessionResumptionUpdate" in msg:
+                upd = msg.get("sessionResumptionUpdate") or {}
+                if upd.get("resumable") and upd.get("newHandle"):
+                    self._resumption_handle = str(upd["newHandle"])
 
             if "goAway" in msg:
                 self._log("Server sent GoAway; reconnecting cleanly with context")
@@ -1306,9 +1316,9 @@ class GliderLiveAgent(QObject):
                 pass
 
         try:
-            # 50ms chunks (800 samples @ 16 kHz) for faster voice turn latency
-            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=800, callback=callback):
-                self._log("Microphone stream active (16 kHz, 50ms chunks)")
+            # 30ms chunks (480 samples @ 16 kHz) per Google Live API best practices
+            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480, callback=callback):
+                self._log("Microphone stream active (16 kHz, 30ms chunks)")
                 while not self._stop_event.is_set():
                     try:
                         chunk = await asyncio.wait_for(pcm_q.get(), timeout=0.2)
@@ -1635,7 +1645,7 @@ class GliderLiveAgent(QObject):
         text = str(args.get("text", "")).strip()
         if not text:
             return {"error": "empty_text"}
-        want_critique = bool(args.get("critique", True))
+        want_critique = bool(args.get("critique", False))
         before_img = None
         try:
             before_img = self.actions.capture_image()
@@ -1676,7 +1686,7 @@ class GliderLiveAgent(QObject):
         raw_shape = str(args.get("shape", "")).strip()
         raw_svg = str(args.get("svg", "")).strip()
         raw_pts = args.get("points") or []
-        want_critique = bool(args.get("critique", True))
+        want_critique = bool(args.get("critique", False))
         before_img = None
         try:
             before_img = self.actions.capture_image()
