@@ -12,9 +12,11 @@ val localProps = Properties().apply {
     }
 }
 
-val geminiApiKey: String = System.getenv("GEMINI_API_KEY")
-    ?: localProps.getProperty("GEMINI_API_KEY")
-    ?: ""
+val geminiApiKey: String = (
+    System.getenv("GEMINI_API_KEY")
+        ?: localProps.getProperty("GEMINI_API_KEY")
+        ?: ""
+    ).replace("\\", "\\\\").replace("\"", "\\\"")
 
 android {
     namespace = "com.glider.agent"
@@ -24,8 +26,8 @@ android {
         applicationId = "com.glider.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         // Inject Gemini API key at build time (never hardcoded in source)
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")

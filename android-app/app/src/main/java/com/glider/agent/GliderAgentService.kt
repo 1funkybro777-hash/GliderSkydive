@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.PointF
@@ -104,6 +105,7 @@ class GliderAgentService : Service() {
     private var captureThread: HandlerThread? = null
     private var micThread: Thread? = null
     private var actionExecutor: ExecutorService? = null
+    private var playbackExecutor: ExecutorService? = null
 
     private var screenW = 1080
     private var screenH = 2400
@@ -138,8 +140,16 @@ class GliderAgentService : Service() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
-                if (resultCode == Activity.RESULT_OK && resultData != null) {
+                if (!shareScreenImages) {
+                    startEverything(Activity.RESULT_OK, resultData ?: Intent())
+                } else if (resultCode == Activity.RESULT_OK && resultData != null) {
                     startEverything(resultCode, resultData)
+                } else {
+                    createNotificationChannel()
+                    startAsForeground()
+                    showToast("Screen capture permission is required while Live video control is on.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
             }
         }
@@ -165,11 +175,14 @@ class GliderAgentService : Service() {
     }
 
     private fun startEverything(resultCode: Int, resultData: Intent) {
+        if (isRunning) {
+            stopEverything()
+        }
         isRunning = true
         isPaused = false
         isMicMuted = false
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification())
+        startAsForeground()
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val densityDpi: Int
@@ -215,6 +228,7 @@ class GliderAgentService : Service() {
 
         initAudioTrack24k()
         actionExecutor = Executors.newSingleThreadExecutor()
+        playbackExecutor = Executors.newSingleThreadExecutor()
 
         val apiKey = ApiKeyStore.resolve(this)
         if (apiKey.isBlank()) {
@@ -257,8 +271,21 @@ class GliderAgentService : Service() {
                 }
 
                 override fun onAudioChunk(pcm24k: ByteArray) {
-                    if (speakReplies && !isPaused) {
-                        audioTrack?.write(pcm24k, 0, pcm24k.size)
+                    if (!speakReplies || isPaused) return
+                    val track = audioTrack ?: return
+                    val exec = playbackExecutor
+                    if (exec != null && !exec.isShutdown) {
+                        exec.execute {
+                            try {
+                                track.write(pcm24k, 0, pcm24k.size)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    } else {
+                        try {
+                            track.write(pcm24k, 0, pcm24k.size)
+                        } catch (_: Exception) {
+                        }
                     }
                 }
 
@@ -421,24 +448,24 @@ class GliderAgentService : Service() {
                     val py = normToPxY(args.optDouble("y", 500.0))
                     val label = args.optString("label", "Tap")
                     overlay?.moveCursor(px.toInt(), py.toInt(), label)
-                    acc.tap(px, py)
-                    response.put("status", "ok")
+                    val ok = acc.tap(px, py)
+                    response.put("status", if (ok) "ok" else "gesture_failed")
                 }
                 "double_tap" -> {
                     val px = normToPxX(args.optDouble("x", 500.0))
                     val py = normToPxY(args.optDouble("y", 500.0))
                     val label = args.optString("label", "Double tap")
                     overlay?.moveCursor(px.toInt(), py.toInt(), label)
-                    acc.doubleTap(px, py)
-                    response.put("status", "ok")
+                    val ok = acc.doubleTap(px, py)
+                    response.put("status", if (ok) "ok" else "gesture_failed")
                 }
                 "long_press" -> {
                     val px = normToPxX(args.optDouble("x", 500.0))
                     val py = normToPxY(args.optDouble("y", 500.0))
                     val dur = args.optLong("durationMs", 700L)
                     overlay?.moveCursor(px.toInt(), py.toInt(), args.optString("label", "Hold"))
-                    acc.longPress(px, py, dur)
-                    response.put("status", "ok")
+                    val ok = acc.longPress(px, py, dur)
+                    response.put("status", if (ok) "ok" else "gesture_failed")
                 }
                 "swipe_drag" -> {
                     val x1 = normToPxX(args.optDouble("x1", 500.0))
@@ -447,22 +474,22 @@ class GliderAgentService : Service() {
                     val y2 = normToPxY(args.optDouble("y2", 300.0))
                     val dur = args.optLong("durationMs", defaultSwipeMs())
                     overlay?.moveCursor(x2.toInt(), y2.toInt(), args.optString("label", "Swiping"))
-                    acc.swipeDrag(x1, y1, x2, y2, dur)
-                    response.put("status", "ok")
+                    val ok = acc.swipeDrag(x1, y1, x2, y2, dur)
+                    response.put("status", if (ok) "ok" else "gesture_failed")
                 }
                 "scroll" -> {
                     val dir = args.optString("direction", "down")
                     overlay?.showBubble("Scrolling $dir")
-                    acc.scroll(dir, screenW, screenH)
-                    response.put("status", "ok").put("direction", dir)
+                    val ok = acc.scroll(dir, screenW, screenH)
+                    response.put("status", if (ok) "ok" else "gesture_failed").put("direction", dir)
                 }
                 "draw_touch_path" -> {
                     val pts = parsePoints(args.optJSONArray("points"))
                     val dur = args.optLong("durationMs", 950L)
                     if (pts.size >= 2) {
                         overlay?.moveCursor(pts.last().first.toInt(), pts.last().second.toInt(), args.optString("label", "Drawing"))
-                        acc.drawGesture(pts, dur)
-                        response.put("status", "ok").put("pointsCount", pts.size)
+                        val ok = acc.drawGesture(pts, dur)
+                        response.put("status", if (ok) "ok" else "gesture_failed").put("pointsCount", pts.size)
                     } else {
                         response.put("error", "need_at_least_2_points")
                     }
@@ -666,6 +693,8 @@ class GliderAgentService : Service() {
         reader.setOnImageAvailableListener({ r ->
             val now = System.currentTimeMillis()
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            var bitmap: Bitmap? = null
+            var cropped: Bitmap? = null
             try {
                 // Zero media retention: frames live strictly in RAM and recycle immediately.
                 if (isPaused || now - lastFrameMs < 1000L) return@setOnImageAvailableListener
@@ -674,20 +703,27 @@ class GliderAgentService : Service() {
                 val buffer = plane.buffer
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
+                if (pixelStride <= 0 || rowStride <= 0) return@setOnImageAvailableListener
                 val rowPadding = rowStride - pixelStride * scaledW
-                val bitmap = Bitmap.createBitmap(
+                bitmap = Bitmap.createBitmap(
                     scaledW + rowPadding / pixelStride,
                     scaledH,
                     Bitmap.Config.ARGB_8888
                 )
                 bitmap.copyPixelsFromBuffer(buffer)
-                val cropped = Bitmap.createBitmap(bitmap, 0, 0, scaledW, scaledH)
+                cropped = if (bitmap.width == scaledW) {
+                    bitmap
+                } else {
+                    Bitmap.createBitmap(bitmap, 0, 0, scaledW, scaledH)
+                }
                 val out = ByteArrayOutputStream()
                 cropped.compress(Bitmap.CompressFormat.JPEG, 75, out)
                 geminiClient?.sendScreenFrameJpeg(out.toByteArray())
-                cropped.recycle()
-                bitmap.recycle()
+            } catch (_: Exception) {
+                // Drop a bad frame instead of killing live vision.
             } finally {
+                if (cropped != null && cropped !== bitmap) cropped.recycle()
+                bitmap?.recycle()
                 image.close()
             }
         }, handler)
@@ -732,15 +768,25 @@ class GliderAgentService : Service() {
             AudioFormat.ENCODING_PCM_16BIT,
             maxOf(minBuf, 4096)
         )
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            throw IllegalStateException("Microphone could not be initialized")
+        }
         audioRecord = record
         record.startRecording()
 
         micThread = Thread {
             val buffer = ByteArray(3200) // ~100ms chunk (RAM only, zero retention)
+            val silence = ByteArray(3200)
             while (isRunning && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(buffer, 0, buffer.size)
-                if (read > 0 && !isMicMuted && !isPaused) {
-                    geminiClient?.sendPcmAudio16k(buffer.copyOf(read))
+                if (read > 0) {
+                    // Keep sending frames while muted/paused so Gemini does not close the idle socket.
+                    if (!isMicMuted && !isPaused) {
+                        geminiClient?.sendPcmAudio16k(buffer.copyOf(read))
+                    } else {
+                        geminiClient?.sendPcmAudio16k(silence.copyOf(read))
+                    }
                 }
             }
         }.apply { start() }
@@ -779,6 +825,8 @@ class GliderAgentService : Service() {
         isMicMuted = false
         actionExecutor?.shutdownNow()
         actionExecutor = null
+        playbackExecutor?.shutdownNow()
+        playbackExecutor = null
         geminiClient?.close()
         geminiClient = null
         overlay?.hide()
@@ -789,6 +837,10 @@ class GliderAgentService : Service() {
             release()
         }
         audioRecord = null
+        try {
+            micThread?.join(400)
+        } catch (_: Exception) {
+        }
         micThread = null
 
         audioTrack?.apply {
@@ -814,6 +866,27 @@ class GliderAgentService : Service() {
         captureThread = null
     }
 
+    private fun startAsForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= 34) {
+            val type = if (shareScreenImages) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIF_ID, notification, type)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
     private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
@@ -834,11 +907,18 @@ class GliderAgentService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE
         )
+        val openApp = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Glider is active")
             .setContentText(if (teachingMode) "Teaching Mode · Zero media retention" else "Live control · Zero media retention")
             .setOngoing(true)
+            .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Emergency Stop", stopPending)
             .build()
     }

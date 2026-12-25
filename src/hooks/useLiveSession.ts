@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PhoneAction, ScreenAnnotation } from '../types';
-import { float32ToPcmBase64, pcmBase64ToFloat32 } from '../utils/media';
+import { float32ToPcmBase64, pcmBase64ToFloat32, resampleFloat32 } from '../utils/media';
 
 export type LiveStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
@@ -26,11 +26,14 @@ export function useLiveSession(callbacks: LiveCallbacks) {
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
 
+  const speakRepliesRef = useRef(true);
+
   const wsRef = useRef<WebSocket | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
   const nextStartTimeRef = useRef(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const speakingTimerRef = useRef<number | null>(null);
@@ -63,6 +66,14 @@ export function useLiveSession(callbacks: LiveCallbacks) {
       }
       processorRef.current = null;
     }
+    if (silentGainRef.current) {
+      try {
+        silentGainRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      silentGainRef.current = null;
+    }
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
@@ -87,6 +98,7 @@ export function useLiveSession(callbacks: LiveCallbacks) {
   }, [clearPlayback]);
 
   const playChunk = useCallback((base64Audio: string) => {
+    if (!speakRepliesRef.current) return;
     let ctx = outputCtxRef.current;
     if (!ctx) {
       ctx = new AudioContext({ sampleRate: 24000 });
@@ -135,6 +147,11 @@ export function useLiveSession(callbacks: LiveCallbacks) {
       isMutedRef.current = false;
 
       try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw Object.assign(new Error('Microphone access needs HTTPS or localhost.'), {
+            name: 'NotSupportedError',
+          });
+        }
         const micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
@@ -146,10 +163,17 @@ export function useLiveSession(callbacks: LiveCallbacks) {
         });
         micStreamRef.current = micStream;
 
-        const inputCtx = new AudioContext({ sampleRate: 16000 });
+        // Browsers often ignore a requested 16 kHz capture rate, so resample later.
+        const inputCtx = new AudioContext();
         inputCtxRef.current = inputCtx;
         const outputCtx = new AudioContext({ sampleRate: 24000 });
         outputCtxRef.current = outputCtx;
+        if (inputCtx.state === 'suspended') {
+          await inputCtx.resume().catch(() => {});
+        }
+        if (outputCtx.state === 'suspended') {
+          await outputCtx.resume().catch(() => {});
+        }
 
         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
         const ws = new WebSocket(`${proto}://${window.location.host}/live?voice=${encodeURIComponent(voice)}`);
@@ -160,8 +184,12 @@ export function useLiveSession(callbacks: LiveCallbacks) {
           const processor = inputCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = processor;
 
+          const silentGain = inputCtx.createGain();
+          silentGain.gain.value = 0;
+          silentGainRef.current = silentGain;
           source.connect(processor);
-          processor.connect(inputCtx.destination);
+          processor.connect(silentGain);
+          silentGain.connect(inputCtx.destination);
 
           processor.onaudioprocess = (event) => {
             if (ws.readyState !== WebSocket.OPEN) return;
@@ -174,8 +202,10 @@ export function useLiveSession(callbacks: LiveCallbacks) {
             const rms = Math.sqrt(sum / (channel.length / 8));
             setMicLevel(isMutedRef.current ? 0 : Math.min(1, rms * 5.5));
 
-            if (isMutedRef.current) return;
-            ws.send(JSON.stringify({ type: 'audio', audio: float32ToPcmBase64(channel) }));
+            const pcm = isMutedRef.current
+              ? new Float32Array(Math.max(1, Math.round(channel.length * (16000 / inputCtx.sampleRate))))
+              : resampleFloat32(channel, inputCtx.sampleRate, 16000);
+            ws.send(JSON.stringify({ type: 'audio', audio: float32ToPcmBase64(pcm) }));
           };
         };
 
@@ -239,12 +269,19 @@ export function useLiveSession(callbacks: LiveCallbacks) {
           if (wsRef.current === ws) stop();
         };
       } catch (err) {
+        const name = err instanceof Error ? err.name : '';
         const message =
-          err instanceof Error && err.name === 'NotAllowedError'
-            ? 'Microphone permission denied — you can still tap or type commands below.'
-            : err instanceof Error
-              ? err.message
-              : 'Failed to start live voice.';
+          name === 'NotAllowedError'
+            ? 'Microphone permission denied. Allow mic access, then try again.'
+            : name === 'NotFoundError'
+              ? 'No microphone was found on this device.'
+              : name === 'NotSupportedError' || name === 'NotReadableError'
+                ? err instanceof Error && err.message.includes('HTTPS')
+                  ? err.message
+                  : 'This browser could not start the microphone. Try Chrome or Safari and allow mic access.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Failed to start live voice.';
         callbacksRef.current.onError(message);
         stop();
         setStatus('error');
@@ -281,6 +318,11 @@ export function useLiveSession(callbacks: LiveCallbacks) {
     setIsMuted((prev) => !prev);
   }, []);
 
+  const setSpeakReplies = useCallback((enabled: boolean) => {
+    speakRepliesRef.current = enabled;
+    if (!enabled) clearPlayback();
+  }, [clearPlayback]);
+
   useEffect(() => {
     return () => stop();
   }, [stop]);
@@ -296,5 +338,6 @@ export function useLiveSession(callbacks: LiveCallbacks) {
     sendText,
     interrupt,
     toggleMute,
+    setSpeakReplies,
   };
 }

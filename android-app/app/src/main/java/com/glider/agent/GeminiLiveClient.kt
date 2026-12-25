@@ -488,6 +488,14 @@ class GeminiLiveClient(
             return
         }
 
+        json.optJSONObject("goAway")?.let {
+            if (!reportedError) {
+                reportedError = true
+                listener.onError("Gemini asked the session to end. Restart Glider to continue.")
+            }
+            return
+        }
+
         if (json.has("setupComplete")) {
             listener.onReady()
             return

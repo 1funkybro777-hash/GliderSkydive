@@ -19,6 +19,24 @@ export function float32ToPcmBase64(input: Float32Array): string {
   return btoa(binary);
 }
 
+/** Linear-resample Float32 PCM from the browser capture rate to 16 kHz. */
+export function resampleFloat32(input: Float32Array, fromRate: number, toRate = 16000): Float32Array {
+  if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate || input.length === 0) {
+    return input;
+  }
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const output = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const src = i * ratio;
+    const i0 = Math.min(input.length - 1, Math.floor(src));
+    const i1 = Math.min(input.length - 1, i0 + 1);
+    const frac = src - i0;
+    output[i] = input[i0] * (1 - frac) + input[i1] * frac;
+  }
+  return output;
+}
+
 /** Decode base64 Int16 LE PCM string into Float32 PCM array for Web Audio playback */
 export function pcmBase64ToFloat32(base64: string): Float32Array {
   const binary = atob(base64);
