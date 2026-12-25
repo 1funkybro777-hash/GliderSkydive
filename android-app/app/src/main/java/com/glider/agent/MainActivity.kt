@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var startButton: TextView
     private lateinit var accessibilityStatus: TextView
+    private lateinit var overlayStatus: TextView
     private lateinit var micStatus: TextView
     private lateinit var apiKeyStatus: TextView
     private lateinit var apiKeySubtitle: TextView
@@ -70,21 +71,9 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val serviceIntent = Intent(this, GliderAgentService::class.java).apply {
-                action = GliderAgentService.ACTION_START
-                putExtra(GliderAgentService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(GliderAgentService.EXTRA_RESULT_DATA, result.data)
-                putExtra(GliderAgentService.EXTRA_SPEAK_REPLIES, prefs.getBoolean("speak_replies", true))
-                putExtra(GliderAgentService.EXTRA_SHARE_SCREEN, prefs.getBoolean("share_screen", true))
-                putExtra(GliderAgentService.EXTRA_PLANNING, prefs.getString("planning", "live_only"))
-                putExtra(GliderAgentService.EXTRA_TEACHING_MODE, prefs.getBoolean("teaching_mode", false))
-                putExtra(GliderAgentService.EXTRA_SPEED_MODE, prefs.getString("speed_mode", "balanced"))
-                putExtra(GliderAgentService.EXTRA_CUSTOM_INSTRUCTIONS, prefs.getString("custom_instructions", ""))
-                putExtra(GliderAgentService.EXTRA_SAFEGUARDS, prefs.getBoolean("safeguards", true))
-            }
-            ContextCompat.startForegroundService(this, serviceIntent)
-            // Minimize immediately so Glider operates over REAL Android apps
-            moveTaskToBack(true)
+            startAgentService(result.resultCode, result.data)
+        } else {
+            Toast.makeText(this, "Screen capture was cancelled. Glider did not start.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -356,10 +345,16 @@ class MainActivity : AppCompatActivity() {
 
         val permCard = makeCard()
         accessibilityStatus = TextView(this).apply { textSize = 13f }
+        overlayStatus = TextView(this).apply { textSize = 13f }
         micStatus = TextView(this).apply { textSize = 13f }
 
         permCard.addView(makePermRow("Accessibility", accessibilityStatus) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        permCard.addView(makePermRow("Display over apps", overlayStatus) {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
         })
         permCard.addView(makePermRow("Microphone", micStatus) {
             micPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
@@ -564,6 +559,10 @@ class MainActivity : AppCompatActivity() {
         accessibilityStatus.text = if (accOn) "● Active" else "Tap to enable"
         accessibilityStatus.setTextColor(Color.parseColor(if (accOn) "#10B981" else "#646179"))
 
+        val overlayOn = Settings.canDrawOverlays(this)
+        overlayStatus.text = if (overlayOn) "● Active" else "Tap to enable"
+        overlayStatus.setTextColor(Color.parseColor(if (overlayOn) "#10B981" else "#646179"))
+
         val micOn = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -593,6 +592,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow Display over other apps, then tap Start again.", Toast.LENGTH_LONG).show()
             startActivity(
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             )
@@ -600,6 +600,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (GliderAccessibilityService.instance == null) {
+            Toast.makeText(this, "Enable Glider Screen Control, then tap Start again.", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
@@ -617,12 +618,33 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        requestScreenCaptureAndGoBackground()
+        if (prefs.getBoolean("share_screen", true)) {
+            requestScreenCaptureAndGoBackground()
+        } else {
+            startAgentService(Activity.RESULT_OK, null)
+        }
     }
 
     private fun requestScreenCaptureAndGoBackground() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun startAgentService(resultCode: Int, data: Intent?) {
+        val serviceIntent = Intent(this, GliderAgentService::class.java).apply {
+            action = GliderAgentService.ACTION_START
+            putExtra(GliderAgentService.EXTRA_RESULT_CODE, resultCode)
+            if (data != null) putExtra(GliderAgentService.EXTRA_RESULT_DATA, data)
+            putExtra(GliderAgentService.EXTRA_SPEAK_REPLIES, prefs.getBoolean("speak_replies", true))
+            putExtra(GliderAgentService.EXTRA_SHARE_SCREEN, prefs.getBoolean("share_screen", true))
+            putExtra(GliderAgentService.EXTRA_PLANNING, prefs.getString("planning", "live_only"))
+            putExtra(GliderAgentService.EXTRA_TEACHING_MODE, prefs.getBoolean("teaching_mode", false))
+            putExtra(GliderAgentService.EXTRA_SPEED_MODE, prefs.getString("speed_mode", "balanced"))
+            putExtra(GliderAgentService.EXTRA_CUSTOM_INSTRUCTIONS, prefs.getString("custom_instructions", ""))
+            putExtra(GliderAgentService.EXTRA_SAFEGUARDS, prefs.getBoolean("safeguards", true))
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+        moveTaskToBack(true)
     }
 
     private fun makeCard(): LinearLayout = LinearLayout(this).apply {

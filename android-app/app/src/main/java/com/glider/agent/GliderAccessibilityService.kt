@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-control Android AccessibilityService powering Glider across ANY installed app:
@@ -86,27 +87,28 @@ class GliderAccessibilityService : AccessibilityService() {
     }
 
     /** Injects a real single touch tap at pixel coordinates (x, y). */
-    fun tap(x: Float, y: Float, onDone: (() -> Unit)? = null) {
+    fun tap(x: Float, y: Float, onDone: (() -> Unit)? = null): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0, 75)
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), 900L, onDone)
     }
 
     /** Injects a real double-tap gesture (e.g., like a post or zoom). */
-    fun doubleTap(x: Float, y: Float, onDone: (() -> Unit)? = null) {
+    fun doubleTap(x: Float, y: Float, onDone: (() -> Unit)? = null): Boolean {
         val p1 = Path().apply { moveTo(x, y) }
         val p2 = Path().apply { moveTo(x, y) }
         val s1 = GestureDescription.StrokeDescription(p1, 0, 55)
         val s2 = GestureDescription.StrokeDescription(p2, 110, 55)
         val gesture = GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
-        dispatchSimpleGesture(gesture, onDone)
+        return dispatchAndWait(gesture, 1100L, onDone)
     }
 
     /** Injects a real long-press gesture at pixel coordinates (x, y). */
-    fun longPress(x: Float, y: Float, durationMs: Long = 700, onDone: (() -> Unit)? = null) {
+    fun longPress(x: Float, y: Float, durationMs: Long = 700, onDone: (() -> Unit)? = null): Boolean {
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(400, 3000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        val hold = durationMs.coerceIn(400, 3000)
+        val stroke = GestureDescription.StrokeDescription(path, 0, hold)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), hold + 900L, onDone)
     }
 
     /** Injects a real swipe/drag gesture from (x1, y1) to (x2, y2). */
@@ -117,13 +119,14 @@ class GliderAccessibilityService : AccessibilityService() {
         y2: Float,
         durationMs: Long = 420,
         onDone: (() -> Unit)? = null,
-    ) {
+    ): Boolean {
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100, 3000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
+        val dur = durationMs.coerceIn(100, 3000)
+        val stroke = GestureDescription.StrokeDescription(path, 0, dur)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), dur + 900L, onDone)
     }
 
     private fun buildSmoothPath(points: List<PointF>): Path {
@@ -155,9 +158,9 @@ class GliderAccessibilityService : AccessibilityService() {
     ): Boolean {
         if (points.size < 2) return false
         val path = buildSmoothPath(points.map { PointF(it.first, it.second) })
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(180, 5000))
-        dispatchSimpleGesture(GestureDescription.Builder().addStroke(stroke).build(), onDone)
-        return true
+        val dur = durationMs.coerceIn(180, 5000)
+        val stroke = GestureDescription.StrokeDescription(path, 0, dur)
+        return dispatchAndWait(GestureDescription.Builder().addStroke(stroke).build(), dur + 1200L, onDone)
     }
 
     /**
@@ -228,10 +231,10 @@ class GliderAccessibilityService : AccessibilityService() {
     }
 
     /** Convenience scroll helper in a cardinal direction. */
-    fun scroll(direction: String, screenW: Int, screenH: Int) {
+    fun scroll(direction: String, screenW: Int, screenH: Int): Boolean {
         val cx = screenW * 0.5f
         val cy = screenH * 0.5f
-        when (direction.lowercase().trim()) {
+        return when (direction.lowercase().trim()) {
             "down" -> swipeDrag(cx, screenH * 0.78f, cx, screenH * 0.24f, 420)
             "up" -> swipeDrag(cx, screenH * 0.24f, cx, screenH * 0.78f, 420)
             "left" -> swipeDrag(screenW * 0.82f, cy, screenW * 0.18f, cy, 380)
@@ -240,16 +243,31 @@ class GliderAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchSimpleGesture(gesture: GestureDescription, onDone: (() -> Unit)?) {
-        dispatchGesture(gesture, object : GestureResultCallback() {
+    private fun dispatchAndWait(
+        gesture: GestureDescription,
+        timeoutMs: Long,
+        onDone: (() -> Unit)? = null,
+    ): Boolean {
+        val latch = CountDownLatch(1)
+        val completed = AtomicBoolean(false)
+        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
+                completed.set(true)
+                latch.countDown()
                 onDone?.invoke()
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
+                latch.countDown()
                 onDone?.invoke()
             }
         }, null)
+        if (!dispatched) return false
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS) && completed.get()
+        } catch (_: InterruptedException) {
+            false
+        }
     }
 
     /**
@@ -257,16 +275,22 @@ class GliderAccessibilityService : AccessibilityService() {
      * the first visible editable node on screen. Optionally triggers IME enter/submit.
      */
     fun typeText(text: String, submit: Boolean = false): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-            ?: findFirstEditable(root)
-            ?: return false
+        val roots = interactiveRoots()
+        if (roots.isEmpty()) return false
+        val target = roots.firstNotNullOfOrNull { root ->
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                ?: findFirstEditable(root)
+        } ?: return false
 
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok) {
+            setClipboard(text)
+            ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
         if (ok && submit) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -307,11 +331,12 @@ class GliderAccessibilityService : AccessibilityService() {
     fun clickByText(query: String): String {
         val needle = query.lowercase().trim()
         if (needle.isEmpty()) return "empty_query"
-        val root = rootInActiveWindow ?: return "no_active_window"
+        val roots = interactiveRoots()
+        if (roots.isEmpty()) return "no_active_window"
 
         val exactMatches = mutableListOf<AccessibilityNodeInfo>()
         val partialMatches = mutableListOf<AccessibilityNodeInfo>()
-        collectTextMatches(root, needle, exactMatches, partialMatches)
+        roots.forEach { collectTextMatches(it, needle, exactMatches, partialMatches) }
         val match = exactMatches.firstOrNull() ?: partialMatches.firstOrNull() ?: return "not_found"
 
         var clickable: AccessibilityNodeInfo? = match
@@ -355,9 +380,10 @@ class GliderAccessibilityService : AccessibilityService() {
      * with normalized 0-1000 coordinates so Gemini can click/type with high accuracy.
      */
     fun getScreenTree(screenW: Int, screenH: Int, maxNodes: Int = 75): String {
-        val root = rootInActiveWindow ?: return "no_active_window"
+        val roots = interactiveRoots()
+        if (roots.isEmpty()) return "no_active_window"
         val sb = StringBuilder()
-        val pkg = root.packageName?.toString().orEmpty()
+        val pkg = roots.first().packageName?.toString().orEmpty()
         sb.append("app=").append(pkg).append('\n')
         var count = 0
         val rect = Rect()
@@ -398,8 +424,19 @@ class GliderAccessibilityService : AccessibilityService() {
             }
         }
 
-        walk(root)
+        roots.forEach { walk(it) }
         return sb.toString().trim()
+    }
+
+    private fun interactiveRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        windows?.forEach { window ->
+            window.root?.let { roots.add(it) }
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        return roots
     }
 
     fun pressHome() {

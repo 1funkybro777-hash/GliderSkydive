@@ -2,7 +2,7 @@
 
 Glider is a **background-only** Android voice & screen-control agent powered by **Gemini 4 Live** (`gemini-4-live`).
 
-When you tap **GO**, Glider minimizes itself (`moveTaskToBack(true)`), keeps a tiny red live timer pill (`● 00:00`) at the top of your screen, watches your real Android screen via `MediaProjection`, listens to your voice via `AudioRecord`, and controls **any real Android app** (Camera, Instagram, Chrome, Photos, Settings, etc.) using a floating non-blocking cursor + Android `AccessibilityService`.
+When you tap **Start automating**, Glider minimizes itself (`moveTaskToBack(true)`), keeps a floating stop/pause/mute/type bar at the top of your screen, watches your real Android screen via `MediaProjection`, listens to your voice via `AudioRecord`, and controls **any real Android app** (Camera, Instagram, Chrome, Photos, Settings, etc.) using a floating non-blocking cursor + Android `AccessibilityService`.
 
 ## How it works
 

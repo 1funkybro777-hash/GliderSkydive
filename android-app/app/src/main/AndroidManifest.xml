@@ -20,6 +20,8 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_launcher_legacy"
+        android:roundIcon="@drawable/ic_launcher_legacy"
         android:label="Glider"
         android:supportsRtl="true"
         android:theme="@style/Theme.Glider">

@@ -351,7 +351,7 @@ const app = express();
 app.use(express.json({ limit: '15mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY), version: '0.2.0' });
 });
 
 app.get('/api/voices', async (_req: Request, res: Response) => {
@@ -365,21 +365,27 @@ const ANDROID_SOURCE_PATHS = [
   'android-app/local.properties.example',
   'android-app/settings.gradle.kts',
   'android-app/build.gradle.kts',
+  'android-app/gradle.properties',
   'android-app/app/build.gradle.kts',
   'android-app/app/src/main/AndroidManifest.xml',
   'android-app/app/src/main/res/xml/accessibility_service_config.xml',
+  'android-app/app/src/main/res/values/strings.xml',
+  'android-app/app/src/main/res/values/themes.xml',
   'android-app/app/src/main/java/com/glider/agent/MainActivity.kt',
   'android-app/app/src/main/java/com/glider/agent/GliderAgentService.kt',
   'android-app/app/src/main/java/com/glider/agent/GliderOverlayManager.kt',
+  'android-app/app/src/main/java/com/glider/agent/GliderDrawOverlayView.kt',
+  'android-app/app/src/main/java/com/glider/agent/GliderShapeMath.kt',
   'android-app/app/src/main/java/com/glider/agent/GliderAccessibilityService.kt',
   'android-app/app/src/main/java/com/glider/agent/GeminiLiveClient.kt',
+  'android-app/app/src/main/java/com/glider/agent/ApiKeyStore.kt',
 ];
 
 app.get('/api/android-files', (_req: Request, res: Response) => {
   const rootDir = process.cwd();
   const files = ANDROID_SOURCE_PATHS.map((relPath) => {
     const abs = path.resolve(rootDir, relPath);
-    if (!fs.existsSync(abs)) return null;
+    if (!abs.startsWith(rootDir) || !fs.existsSync(abs)) return null;
     const content = fs.readFileSync(abs, 'utf-8');
     return { path: relPath, name: path.basename(relPath), content, bytes: Buffer.byteLength(content, 'utf-8') };
   }).filter(Boolean);
@@ -747,6 +753,11 @@ Live voice mode:
           } else if (msg.type === 'text' && msg.text) {
             session.sendRealtimeInput({ text: String(msg.text) });
           } else if (msg.type === 'interrupt') {
+            try {
+              session.sendRealtimeInput({ audioStreamEnd: true });
+            } catch {
+              // ignore interrupt failures
+            }
             sendSafe({ type: 'interrupted' });
           }
         } catch (err) {
@@ -782,16 +793,20 @@ Live voice mode:
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname);
-    const indexPath = path.join(distDir, 'index.html');
-    if (fs.existsSync(distDir)) {
+    const distCandidates = [
+      path.resolve(__dirname),
+      path.resolve(__dirname, 'dist'),
+      path.resolve(process.cwd(), 'dist'),
+    ];
+    const distDir = distCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
+    if (distDir) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
-        if (fs.existsSync(indexPath)) {
-          res.sendFile(indexPath);
-        } else {
-          res.status(404).send('Build output not found.');
-        }
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      app.get('*', (_req, res) => {
+        res.status(404).send('Build output not found.');
       });
     }
   }

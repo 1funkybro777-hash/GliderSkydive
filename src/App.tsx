@@ -20,7 +20,7 @@ import {
 import { GeminiSparkle, GliderCharacter } from './components/GliderLogo';
 import { useLiveSession } from './hooks/useLiveSession';
 import { captureVideoFrame } from './utils/media';
-import { OfflineIndicator } from './components/PWAInstallButton';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 type AppScreen = 'home' | 'settings' | 'source';
 type AgentMode = 'gemini_live' | 'visual_flash' | 'local';
@@ -41,6 +41,16 @@ interface UserPrefs {
   shareScreen: boolean;
   planning: PlanningMode;
   autoUpdate: boolean;
+}
+
+async function waitForVideoFrame(video: HTMLVideoElement, timeoutMs = 1800): Promise<string | null> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const frame = captureVideoFrame(video, 1024, 0.72);
+    if (frame) return frame;
+    await new Promise((resolve) => window.setTimeout(resolve, 50));
+  }
+  return captureVideoFrame(video, 1024, 0.72);
 }
 
 const DEFAULT_PREFS: UserPrefs = {
@@ -97,11 +107,19 @@ export default function App() {
 
   // Android Kotlin source browser state
   const [files, setFiles] = useState<AndroidFile[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState('');
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [typedCommand, setTypedCommand] = useState('');
 
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const goHome = () => {
+    setErrorMsg(null);
+    setScreen('home');
+  };
 
   const savePref = <K extends keyof UserPrefs>(key: K, value: UserPrefs[K]) => {
     setPrefs((prev) => {
@@ -114,6 +132,11 @@ export default function App() {
       return next;
     });
   };
+
+  useEffect(() => {
+    if (!prefs.autoUpdate || !('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
+  }, [prefs.autoUpdate]);
 
   // Check real server key availability + mic permission state
   useEffect(() => {
@@ -138,17 +161,36 @@ export default function App() {
   // Load real Kotlin Android source files when opening source view
   useEffect(() => {
     if (screen !== 'source' || files.length > 0) return;
+    let cancelled = false;
+    setFilesLoading(true);
+    setFilesError(null);
     fetch('/api/android-files')
-      .then((r) => (r.ok ? r.json() : { files: [] }))
+      .then((r) => {
+        if (!r.ok) throw new Error('Could not load Android source files.');
+        return r.json();
+      })
       .then((d: { files?: AndroidFile[] }) => {
+        if (cancelled) return;
         const list = Array.isArray(d.files) ? d.files : [];
         setFiles(list);
         if (list.length > 0) {
           const preferred = list.find((f) => f.name === 'MainActivity.kt') || list[0];
           setSelectedPath(preferred.path);
+        } else {
+          setFilesError('No Android source files were found on this server.');
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setFilesError(err instanceof Error ? err.message : 'Could not load Android source files.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFilesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [screen, files.length]);
 
   const stopScreenShare = () => {
@@ -173,11 +215,15 @@ export default function App() {
     onClearOverlays: () => {},
     onInputTranscript: (text) => setLiveCaption(text.trim()),
     onOutputTranscript: (text) => {
-      if (prefs.speakReplies) setLiveCaption(text.trim());
+      setLiveCaption(text.trim());
     },
     onTurnComplete: () => {},
     onError: (msg) => setErrorMsg(msg),
   });
+
+  useEffect(() => {
+    live.setSpeakReplies(prefs.speakReplies);
+  }, [live.setSpeakReplies, prefs.speakReplies]);
 
   // Stream real screen frames at <= 1 FPS while live session is running & shareScreen is enabled
   useEffect(() => {
@@ -215,6 +261,11 @@ export default function App() {
       return;
     }
 
+    if (hasServerKey === false) {
+      setErrorMsg('Gemini API key is missing on the server. Add GEMINI_API_KEY, then try again.');
+      return;
+    }
+
     let initialFrame: string | null = null;
     if (prefs.shareScreen && navigator.mediaDevices?.getDisplayMedia) {
       try {
@@ -227,7 +278,7 @@ export default function App() {
         if (screenVideoRef.current) {
           screenVideoRef.current.srcObject = displayStream;
           await screenVideoRef.current.play().catch(() => {});
-          initialFrame = captureVideoFrame(screenVideoRef.current, 1024, 0.72);
+          initialFrame = await waitForVideoFrame(screenVideoRef.current);
         }
         displayStream.getVideoTracks()[0]?.addEventListener('ended', stopScreenShare);
       } catch {
@@ -236,8 +287,20 @@ export default function App() {
     }
 
     setLiveCaption('Listening…');
+    live.setSpeakReplies(prefs.speakReplies);
     await live.start('Zephyr', initialFrame);
     setMicActive(true);
+  };
+
+  const handleSendTypedCommand = () => {
+    const text = typedCommand.trim();
+    if (!text) return;
+    if (live.sendText(text)) {
+      setLiveCaption(`You: ${text}`);
+      setTypedCommand('');
+    } else {
+      setErrorMsg('Start a live session before sending a typed command.');
+    }
   };
 
   const modeLabel =
@@ -266,7 +329,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = file.name;
+    a.download = file.path.split('/').slice(-2).join('-');
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -296,7 +359,8 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <PWAInstallButton compact onShowAndroidGuide={() => setScreen('source')} />
                 <button
                   type="button"
                   onClick={() => setHelpOpen(true)}
@@ -307,7 +371,10 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScreen('settings')}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setScreen('settings');
+                  }}
                   aria-label="Settings"
                   className="flex h-10 w-10 items-center justify-center rounded-full bg-[#EEECF6] text-[#2E2A44] transition-colors hover:bg-[#E4E1F2]"
                 >
@@ -328,6 +395,7 @@ export default function App() {
                   <>
                     Tap Glider and say{' '}
                     <span className="font-semibold text-[#5242D6]">“Open Clock”</span>
+                    . Real Android control needs the APK.
                   </>
                 )}
               </p>
@@ -404,8 +472,16 @@ export default function App() {
 
               {/* Error banner if needed */}
               {errorMsg && (
-                <div className="mb-4 w-full rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
-                  {errorMsg}
+                <div className="mb-4 flex w-full items-start justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-left text-xs text-rose-700">
+                  <span>{errorMsg}</span>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMsg(null)}
+                    className="shrink-0 font-semibold text-rose-800"
+                    aria-label="Dismiss error"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -427,11 +503,41 @@ export default function App() {
                   </>
                 ) : (
                   <>
-                    <Mic className="h-5 w-5" />
-                    <span>{isConnecting ? 'Connecting…' : 'Start automating'}</span>
+                    {prefs.mode === 'local' ? <Code2 className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+                    <span>
+                      {isConnecting
+                        ? 'Connecting…'
+                        : prefs.mode === 'local'
+                          ? 'Browse Android source'
+                          : 'Start automating'}
+                    </span>
                   </>
                 )}
               </button>
+
+              {isLive && (
+                <form
+                  className="mt-3 flex w-full items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSendTypedCommand();
+                  }}
+                >
+                  <input
+                    value={typedCommand}
+                    onChange={(e) => setTypedCommand(e.target.value)}
+                    placeholder="Type a command instead of speaking"
+                    aria-label="Typed command"
+                    className="min-h-[48px] flex-1 rounded-2xl border border-[#EAE8F5] bg-white px-4 text-sm text-[#1A1829] outline-none ring-[#5242D6]/20 focus:ring-4"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[48px] rounded-2xl bg-[#5242D6] px-4 text-sm font-semibold text-white"
+                  >
+                    Send
+                  </button>
+                </form>
+              )}
 
               {/* Mode dropdown button matching screenshot */}
               <button
@@ -452,7 +558,10 @@ export default function App() {
             <footer className="flex justify-center pt-2">
               <button
                 type="button"
-                onClick={() => setScreen('source')}
+                onClick={() => {
+                  setErrorMsg(null);
+                  setScreen('source');
+                }}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-[#7A7790] transition-colors hover:text-[#5242D6]"
               >
                 <Code2 className="h-3.5 w-3.5" />
@@ -471,7 +580,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setScreen('home')}
+                  onClick={goHome}
                   aria-label="Back to home"
                   className="flex h-10 w-10 items-center justify-center rounded-full text-[#1A1829] hover:bg-[#ECEAF6]"
                 >
@@ -481,7 +590,7 @@ export default function App() {
                   Settings
                 </h1>
               </div>
-              <span className="font-mono text-xs text-[#8C89A0]">v0.1.0</span>
+              <span className="font-mono text-xs text-[#8C89A0]">v0.2.0</span>
             </header>
 
             {/* Card 1: Gemini Live Configuration */}
@@ -506,8 +615,10 @@ export default function App() {
               <p className="mt-4 text-[13.5px] leading-relaxed text-[#646179]">
                 Google receives live audio and visible screen labels during live sessions.
                 {hasServerKey === false
-                  ? ' Configure GEMINI_API_KEY in Settings → Secrets to connect.'
-                  : ' Connected securely via server environment.'}
+                  ? ' Configure GEMINI_API_KEY on the server to connect.'
+                  : hasServerKey
+                    ? ' Connected securely via the server environment.'
+                    : ' Checking server configuration…'}
               </p>
 
               {/* Status line (no API key input UI per security & Gemini guidelines) */}
@@ -515,7 +626,11 @@ export default function App() {
                 <span className="font-medium text-[#646179]">Gemini API status</span>
                 <span
                   className={`font-semibold ${
-                    hasServerKey === false ? 'text-amber-600' : 'text-emerald-600'
+                    hasServerKey === true
+                      ? 'text-emerald-600'
+                      : hasServerKey === false
+                        ? 'text-amber-600'
+                        : 'text-[#8C89A0]'
                   }`}
                 >
                   {hasServerKey === null
@@ -566,7 +681,22 @@ export default function App() {
                   Visual planning
                 </div>
 
-                <div className="mt-3 space-y-3">
+                <div
+                  className="mt-3 space-y-3"
+                  role="radiogroup"
+                  aria-label="Visual planning"
+                  onKeyDown={(e) => {
+                    const order = ['live_only', 'flash', 'flash_lite'] as const;
+                    const idx = order.indexOf(prefs.planning);
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+                      e.preventDefault();
+                      savePref('planning', order[(idx + 1) % order.length]);
+                    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      savePref('planning', order[(idx - 1 + order.length) % order.length]);
+                    }
+                  }}
+                >
                   {(
                     [
                       { id: 'live_only', label: 'Live tools only' },
@@ -579,6 +709,8 @@ export default function App() {
                       <button
                         key={opt.id}
                         type="button"
+                        role="radio"
+                        aria-checked={selected}
                         onClick={() => savePref('planning', opt.id)}
                         className="flex w-full items-center gap-3 text-left text-[15px] text-[#2B2840]"
                       >
@@ -598,7 +730,7 @@ export default function App() {
                 </div>
 
                 <p className="mt-4 text-[13px] leading-relaxed text-[#7A7790]">
-                  Computer Use sends eligible screenshots and commands to a separate Gemini model for complex tasks.
+                  These planning presets are saved for the Android agent. The browser preview currently uses Gemini Live tools only.
                 </p>
               </div>
             </section>
@@ -701,7 +833,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setScreen('home')}
+                  onClick={goHome}
                   aria-label="Back to home"
                   className="flex h-10 w-10 items-center justify-center rounded-full text-[#1A1829] hover:bg-[#ECEAF6]"
                 >
@@ -729,6 +861,15 @@ export default function App() {
               </ol>
             </section>
 
+            {filesLoading && (
+              <p className="mt-5 text-sm text-[#646179]">Loading Android source files…</p>
+            )}
+            {filesError && (
+              <p className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+                {filesError}
+              </p>
+            )}
+
             {/* Real Kotlin & Gradle source browser */}
             <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-12">
               <div className="divide-y divide-[#F1EFF9] overflow-hidden rounded-[22px] border border-[#E8E6F3] bg-white lg:col-span-4">
@@ -745,7 +886,11 @@ export default function App() {
                           : 'text-[#4B4861] hover:bg-[#F7F7FC]'
                       }`}
                     >
-                      <span className="truncate font-mono">{f.name}</span>
+                      <span className="min-w-0 truncate font-mono">
+                        {files.filter((item) => item.name === f.name).length > 1
+                          ? f.path.split('/').slice(-2).join('/')
+                          : f.name}
+                      </span>
                       <span className="shrink-0 font-mono text-[10px] text-[#9A97B0]">
                         {Math.max(1, Math.round(f.bytes / 1024))} KB
                       </span>
@@ -758,7 +903,7 @@ export default function App() {
                 {activeFile && (
                   <>
                     <div className="flex items-center justify-between gap-3 border-b border-[#F1EFF9] px-4 py-3">
-                      <span className="truncate font-mono text-xs text-[#646179]">
+                      <span className="min-w-0 break-all font-mono text-xs text-[#646179]">
                         {activeFile.path}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -819,6 +964,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   savePref('mode', 'gemini_live');
+                  savePref('planning', 'live_only');
                   setModeSheetOpen(false);
                 }}
                 className={`flex w-full items-start gap-3.5 rounded-[22px] border bg-white p-4 text-left transition-colors ${
@@ -952,7 +1098,7 @@ export default function App() {
               </button>
             </div>
             <p className="mt-3 text-sm leading-relaxed text-[#646179]">
-              Tap <strong className="font-semibold text-[#1A1829]">Start automating</strong> to launch a live Gemini 4 Live voice session. On Android, install the APK from <span className="font-mono text-xs text-[#5242D6]">android-app/</span> so Glider runs completely in the background over your real apps using Accessibility and Screen Capture.
+              Tap <strong className="font-semibold text-[#1A1829]">Start automating</strong> to launch a live Gemini voice session with optional screen sharing. Browser sessions can listen, speak, and highlight, but they cannot tap other Android apps. Install the APK from <span className="font-mono text-xs text-[#5242D6]">android-app/</span> for background control over real apps using Accessibility and Screen Capture.
             </p>
             <button
               type="button"

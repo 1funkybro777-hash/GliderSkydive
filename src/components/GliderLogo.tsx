@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 interface GliderLogoProps {
   className?: string;
@@ -15,6 +15,8 @@ export const GliderCharacter: React.FC<GliderLogoProps> = ({
   animated = true,
   isLive = false,
 }) => {
+  const uid = useId().replace(/:/g, '');
+  const cloudGradId = `cloudGrad-${uid}`;
   return (
     <svg
       viewBox="0 0 200 180"
@@ -48,7 +50,7 @@ export const GliderCharacter: React.FC<GliderLogoProps> = ({
       {/* Cloud body */}
       <path
         d="M56 124C39 124 30 112 30 98C30 85 39 74 52 72C55 51 73 36 96 36C116 36 133 49 139 67C154 69 166 81 166 96C166 112 154 124 137 124C126 132 114 136 100 136C84 136 69 132 56 124Z"
-        fill="url(#cloudGrad)"
+        fill={`url(#${cloudGradId})`}
         stroke="#2F266B"
         strokeWidth="6"
         strokeLinejoin="round"
@@ -123,7 +125,7 @@ export const GliderCharacter: React.FC<GliderLogoProps> = ({
       </g>
 
       <defs>
-        <linearGradient id="cloudGrad" x1="100" y1="36" x2="100" y2="136" gradientUnits="userSpaceOnUse">
+        <linearGradient id={cloudGradId} x1="100" y1="36" x2="100" y2="136" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#FFFFFF" />
           <stop offset="100%" stopColor="#EEF0FF" />
         </linearGradient>
@@ -133,19 +135,23 @@ export const GliderCharacter: React.FC<GliderLogoProps> = ({
 };
 
 /** 4-color Gemini sparkle icon matching the screenshot */
-export const GeminiSparkle: React.FC<{ className?: string }> = ({ className = 'h-5 w-5' }) => (
-  <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
-    <path
-      d="M12 2C12 7.5 16.5 12 22 12C16.5 12 12 16.5 12 22C12 16.5 7.5 12 2 12C7.5 12 12 7.5 12 2Z"
-      fill="url(#gemSpark)"
-    />
-    <defs>
-      <linearGradient id="gemSpark" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#4285F4" />
-        <stop offset="35%" stopColor="#9B72CB" />
-        <stop offset="70%" stopColor="#34A853" />
-        <stop offset="100%" stopColor="#FBBC05" />
-      </linearGradient>
-    </defs>
-  </svg>
-);
+export const GeminiSparkle: React.FC<{ className?: string }> = ({ className = 'h-5 w-5' }) => {
+  const uid = useId().replace(/:/g, '');
+  const gradId = `gemSpark-${uid}`;
+  return (
+    <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
+      <path
+        d="M12 2C12 7.5 16.5 12 22 12C16.5 12 12 16.5 12 22C12 16.5 7.5 12 2 12C7.5 12 12 7.5 12 2Z"
+        fill={`url(#${gradId})`}
+      />
+      <defs>
+        <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4285F4" />
+          <stop offset="35%" stopColor="#9B72CB" />
+          <stop offset="70%" stopColor="#34A853" />
+          <stop offset="100%" stopColor="#FBBC05" />
+        </linearGradient>
+      </defs>
+    </svg>
+  );
+};
